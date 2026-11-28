@@ -243,8 +243,9 @@ class DuckrunAdapter(DuckDBAdapter):
 
         # OneLake (abfss://) table directories are enumerated with the OneLake DFS REST API:
         # released DuckDB azure can't glob them (duckdb/duckdb-azure#226, fixed only in nightly),
-        # and even the fixed glob is ~25x slower than one List Paths call. Local / az:// stores
-        # use DuckDB glob.
+        # and a non-recursive List Paths returns just the table directories, where a glob either
+        # walks one directory per request or lists every data file. Local / az:// stores use
+        # DuckDB glob.
         if remote.is_abfss(root_path):
             # Inside a Fabric notebook the profile carries no token (the notebook has its own); grab
             # one from notebookutils so the REST list AND the delta_scan views work — otherwise a

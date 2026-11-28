@@ -6,9 +6,11 @@ Local and ``az://`` stores use DuckDB ``glob``.
 
 Why not glob OneLake: the released DuckDB azure extension fails on it (duckdb/duckdb-azure#226 —
 a glob over a directory holding ``_delta_log`` throws a JSON type_error, because OneLake lists
-that entry without owner/group/permissions). The fix is in the nightly extension, but measured
-2026-11-28 the fixed glob took 25.5 s for one 19-table schema that a single List Paths call
-enumerates in about 1 s. So the REST listing stays even after the fix ships.
+that entry without owner/group/permissions). The fix is only in the nightly extension so far.
+Even fixed, glob is the wrong tool here: ``<schema>/*/_delta_log/*.json`` walks one directory per
+request (38 serial calls for a 19-table schema), and ``**`` is one call but a RECURSIVE listing
+that pages through every data file in the schema. The non-recursive List Paths call returns only
+the table directories, so the REST listing stays even after the fix ships.
 """
 import os
 import re
