@@ -4,13 +4,11 @@ For ``abfss://`` we list the schema's table directories with the ADLS Gen2 / One
 "List Paths" REST API, using the same bearer token that authenticates the Delta reads/writes.
 Local and ``az://`` stores use DuckDB ``glob``.
 
-Why not glob OneLake: the released DuckDB azure extension fails on it (duckdb/duckdb-azure#226 —
-a glob over a directory holding ``_delta_log`` throws a JSON type_error, because OneLake lists
-that entry without owner/group/permissions). The fix is only in the nightly extension so far.
-Even fixed, glob is the wrong tool here: ``<schema>/*/_delta_log/*.json`` walks one directory per
-request (38 serial calls for a 19-table schema), and ``**`` is one call but a RECURSIVE listing
-that pages through every data file in the schema. The non-recursive List Paths call returns only
-the table directories, so the REST listing stays even after the fix ships.
+On OneLake the REST call is simply the cheaper listing. Every request is a round trip (~0.5 s),
+and one non-recursive List Paths returns just the table directories — one request however big the
+tables are. A glob has to see files: ``<schema>/*/_delta_log/*.json`` lists one directory per
+request (38 serial calls for a 19-table schema), and ``**`` is a recursive listing that pages
+(5,000 entries a page) through every data file in the schema.
 """
 import os
 import re

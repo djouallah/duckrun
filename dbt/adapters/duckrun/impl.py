@@ -241,11 +241,10 @@ class DuckrunAdapter(DuckDBAdapter):
         schema = schema_relation.schema
         database = schema_relation.database
 
-        # OneLake (abfss://) table directories are enumerated with the OneLake DFS REST API:
-        # released DuckDB azure can't glob them (duckdb/duckdb-azure#226, fixed only in nightly),
-        # and a non-recursive List Paths returns just the table directories, where a glob either
-        # walks one directory per request or lists every data file. Local / az:// stores use
-        # DuckDB glob.
+        # OneLake (abfss://) table directories are enumerated with the OneLake DFS REST API: one
+        # non-recursive List Paths returns just the table directories, which is cheaper than a
+        # glob (one request per directory, or a recursive listing of every data file). Local /
+        # az:// stores use DuckDB glob.
         if remote.is_abfss(root_path):
             # Inside a Fabric notebook the profile carries no token (the notebook has its own); grab
             # one from notebookutils so the REST list AND the delta_scan views work — otherwise a
@@ -307,7 +306,7 @@ class DuckrunAdapter(DuckDBAdapter):
         THE one filter for both discovery paths (per-schema and the cross-schema prefetch), so
         the two can't drift. What is hidden:
 
-        * **Non-Delta directories** (issue #19). OneLake can't be globbed, so the REST listing
+        * **Non-Delta directories** (issue #19). On OneLake the (cheaper) REST listing
           returns directory NAMES — it can't tell a Delta table from a plain folder of parquet
           (an interrupted write). Claiming such a directory exists makes ``is_incremental()``
           true for a table that has no queryable view, and the model then dies with a catalog

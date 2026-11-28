@@ -411,7 +411,7 @@ def test_discovery_propagates_access_error(monkeypatch):
 
 
 # --------------------------------------------- issue #19: a listed dir that isn't a Delta table
-# On OneLake the REST listing returns directory NAMES (abfss can't be globbed), so a folder of
+# On OneLake the REST listing returns directory NAMES (not files), so a folder of
 # parquet with no `_delta_log` — an interrupted write — used to be cached as an existing table.
 # is_incremental() then went true and the model died with "Catalog Error: Table with name X does
 # not exist!", pointing at its own SQL rather than at discovery. duckrun.connect() got this right

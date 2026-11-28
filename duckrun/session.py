@@ -1394,8 +1394,8 @@ class DuckSession:
 
     def _live_table_exists(self, path: str, so=None) -> bool:
         """True iff a Delta table exists at ``path``: its ``_delta_log`` holds a file. One listing,
-        not a log replay — a yes/no needs no snapshot. OneLake can't be globbed, so it is asked over
-        its DFS REST listing; every other store through DuckDB's glob (its secrets). A OneLake root
+        not a log replay — a yes/no needs no snapshot. OneLake is asked over its DFS REST listing (one
+        cheap call); every other store through DuckDB's glob (its secrets). A OneLake root
         with no token to ask with falls back to opening the table."""
         if remote.is_abfss(path):
             if secret.bearer_token(so):
