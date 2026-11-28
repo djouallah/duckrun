@@ -1,12 +1,14 @@
 """Enumerate Delta tables on a remote OneLake/ADLS store for relation discovery.
 
-DuckDB's azure extension can't reliably glob/list OneLake (``abfss://``) directories
-(duckdb/duckdb-azure#226 — a glob over a directory holding ``_delta_log`` fails with a JSON
-type_error, because OneLake lists that entry without owner/group/permissions). Glob-based
-discovery therefore fails on OneLake and read-only commands fail with "schema does not exist". So for ``abfss://`` we
-list the schema's table directories with the ADLS Gen2 / OneLake DFS "List Paths" REST API
-instead, using the same bearer token that authenticates the Delta reads/writes. Local and
-``az://`` stores keep using DuckDB ``glob`` (which works there).
+For ``abfss://`` we list the schema's table directories with the ADLS Gen2 / OneLake DFS
+"List Paths" REST API, using the same bearer token that authenticates the Delta reads/writes.
+Local and ``az://`` stores use DuckDB ``glob``.
+
+Why not glob OneLake: the released DuckDB azure extension fails on it (duckdb/duckdb-azure#226 —
+a glob over a directory holding ``_delta_log`` throws a JSON type_error, because OneLake lists
+that entry without owner/group/permissions). The fix is in the nightly extension, but measured
+2026-11-28 the fixed glob took 25.5 s for one 19-table schema that a single List Paths call
+enumerates in about 1 s. So the REST listing stays even after the fix ships.
 """
 import os
 import re
@@ -197,7 +199,7 @@ def list_delta_tables_via_glob(cursor, root_path: str, schema: str) -> List[str]
     """Table names under ``<root_path>/<schema>`` on a local / az:// / s3:// / gs:// store, via
     DuckDB ``glob``. ``cursor`` is any live DuckDB cursor/connection that can run ``execute`` —
     the caller is responsible for having minted whatever store secret the glob needs first
-    (az://, s3, gcs). OneLake (``abfss://``) can't be globbed; use ``list_delta_tables`` there.
+    (az://, s3, gcs). OneLake (``abfss://``) uses ``list_delta_tables`` (see the module docstring).
 
     Returns ``[]`` when nothing matches — which is what an absent schema dir produces: DuckDB's
     ``glob`` yields zero rows for a missing path, no error. Raises on everything else (missing
@@ -267,9 +269,8 @@ def list_delta_tables(root_path: str, schema: str, storage_options) -> List[str]
 
 def list_files(dir_url: str, storage_options) -> List[str]:
     """Recursively list FILE paths (not directories) under a OneLake/ADLS directory, as full
-    ``abfss://`` URLs. DuckDB's azure extension can't glob OneLake (duckdb-azure#226), so file
-    transfer (``conn.download``) enumerates via the DFS REST API instead — same mechanism as
-    :func:`list_delta_tables`. Returns ``[]`` if the directory doesn't exist yet (HTTP 404) or
+    ``abfss://`` URLs. File transfer (``conn.download``) enumerates via the DFS REST API rather
+    than DuckDB glob (see the module docstring) — same mechanism as :func:`list_delta_tables`. Returns ``[]`` if the directory doesn't exist yet (HTTP 404) or
     there's no token; raises if the store is unreachable (wrong tenant / item not found). Follows
     ``x-ms-continuation`` so a directory with more files than one DFS page is fully enumerated —
     a truncated list here would silently drop files from a download / the append_if_unchanged ingest."""
@@ -324,7 +325,7 @@ def has_delta_log(table_url: str, storage_options) -> bool:
 
 def file_exists(file_url: str, storage_options) -> bool:
     """True if a single file exists on a OneLake/ADLS store (a HEAD on the DFS path). Used by the
-    ``overwrite=False`` guard in ``conn.copy`` — DuckDB glob can't be used on OneLake."""
+    ``overwrite=False`` guard in ``conn.copy`` — one HEAD, rather than a DuckDB glob."""
     token = bearer_token(storage_options)
     if not token:
         return False
