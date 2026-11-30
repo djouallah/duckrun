@@ -33,3 +33,24 @@ A Databricks table (protocol 3/7, `deletionVectors`) with one file of 10 rows (`
 which a `DELETE … WHERE value IN (0, 9)` left 2 marked deleted in a deletion vector. delta-rs and
 DuckDB cannot write a deletion vector, so only a real one tests that duckrun never commits a
 remove of that file without its vector ([#88](https://github.com/djouallah/duckrun/issues/88)).
+
+## `table_with_dv_multi/`
+
+Written for duckrun by Fabric Spark (Spark 4.1, Delta Lake 4.2) on 2026-11-28, copied from OneLake
+as Spark left it: the five commit JSONs, the three data files and the deletion-vector file (Fabric's
+`_delta_log/_stats` and `.crc` side files are left out; no reader needs them). It is the table
+`table_with_dv_small` can't be: several columns, several files, and two files with vectors.
+
+```python
+spark.sql("""CREATE TABLE dvfix.sales_dv (region STRING, sale_date DATE, channel STRING, qty INT,
+             amount DOUBLE) USING delta TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')""")
+# three appends, one file each (coalesce(1)):
+#   file 1: ('east', 2026-01-01, 'web', 1, amount) for amount in 1.5 .. 6.5
+#   file 2: ('east', 2026-01-01, 'web', 1, amount) for amount in 11.5 .. 16.5
+#   file 3: ('west', 2026-01-02, 'store', qty, amount) for (qty, amount) in (2, 21.5) .. (5, 24.5)
+spark.sql("DELETE FROM dvfix.sales_dv WHERE amount IN (1.5, 11.5)")
+```
+
+Protocol 3/7, 14 live rows. Files 1 and 2 each carry a vector (cardinality 1) and are equal on every
+non-float column, so a rewrite that matches rows on those columns must cope with several files
+sharing one key and with a multi-column match.

@@ -20,7 +20,7 @@ from deltalake.exceptions import CommitFailedError, TableNotFoundError
 
 from dbt.adapters.duckrun.policy import (MaintenancePolicy, CHECKPOINT_INTERVAL,
                                          DEFAULT_TARGET_FILE_SIZE)
-from dbt.adapters.duckrun import cow, sortkey
+from dbt.adapters.duckrun import cow, dv_fallback, sortkey
 
 # Target file size: 256 MB (policy.DEFAULT_TARGET_FILE_SIZE): DuckDB's COPY rolls files at it
 # and compaction aims at it. A row group cannot span files, so it caps segments too.
@@ -1013,12 +1013,19 @@ def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
         common = dict(partition_by=parts, row_group_rows=row_group_rows,
                       target_file_size=target_file_size, configuration=dt.metadata().configuration,
                       mapping=cow.column_mapping(dt), operation=operation)
-        scan = cow.scan(path, read_version)
         fcol = quote_ident(cow.FILE_COL)
-        cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
-                    f"SELECT DISTINCT {fcol} AS f FROM {scan} WHERE ({predicate}) IS TRUE")
-        gone = [r[0] for r in cur.execute(f'SELECT f FROM "{touched}"').fetchall()]
-        cow.refuse_dv_files(cur, dt, gone, operation)
+        while True:
+            scan = cow.scan(path, read_version)
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
+                        f"SELECT DISTINCT {fcol} AS f FROM {scan} WHERE ({predicate}) IS TRUE")
+            gone = [r[0] for r in cur.execute(f'SELECT f FROM "{touched}"').fetchall()]
+            # A touched file with a deletion vector: delta-rs rewrites it first, rows unchanged
+            # (dv_fallback, TEMPORARY); the new rows, already a table, replace the slice after.
+            new_version = dv_fallback.purge(cur, dt, path, gone, read_version=read_version,
+                                            operation=operation)
+            if new_version is None:
+                break
+            read_version = new_version
         adds = cow.write_files(cur, f'"{new}"', path,
                                not_null=[f.name for f in dt.schema().fields if not f.nullable],
                                **common)
@@ -2020,7 +2027,7 @@ def compact(cur, path: str, *, dt: Optional[DeltaTable] = None, target_size: Opt
              if d[0].startswith("partition.")]
     key = ", ".join(quote_ident(c) for c in pcols) or "1"
     # A file with a deletion vector stays as it is: its remove would need the vector (see
-    # cow.refuse_dv_files). Unquoted in DuckDB by url_decode, as the log stores paths encoded.
+    # dv_fallback). Unquoted in DuckDB by url_decode, as the log stores paths encoded.
     dvs = sorted(cow.dv_files(cur, dt))
     skip = (f" AND url_decode(path) NOT IN ({', '.join(cow._lit(p) for p in dvs)})" if dvs else "")
     small = cur.sql(
@@ -2818,17 +2825,25 @@ def cow_merge(cur, path: str, data, predicate: str, clauses: List[dict], *, read
         # CHANGES it; only those rows' files (plus, for BY SOURCE, the files of unmatched rows a
         # clause changes) are rewritten. A match that leaves its row identical touches nothing.
         cur.execute(f'CREATE OR REPLACE TEMP TABLE "{src}" AS SELECT * FROM {source}')
-        cur.execute(f'CREATE OR REPLACE TEMP TABLE "{hits}" AS SELECT target.{fcol} AS f, '
-                    f'source.rowid AS rn, {matched_chg} AS chg FROM {scan} AS target '
-                    f'JOIN "{src}" AS source ON ({predicate})')
-        orphans = ""
-        if orphan_chg != "false":
-            orphans = (f" UNION SELECT target.{fcol} FROM {scan} AS target "
-                       f'ANTI JOIN "{src}" AS source ON ({predicate}) WHERE {orphan_chg}')
-        cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
-                    f'SELECT f FROM "{hits}" WHERE chg{orphans}')
-        gone = [r[0] for r in cur.execute(f'SELECT DISTINCT f FROM "{touched}"').fetchall()]
-        cow.refuse_dv_files(cur, dt, gone, "MERGE")
+        while True:
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{hits}" AS SELECT target.{fcol} AS f, '
+                        f'source.rowid AS rn, {matched_chg} AS chg FROM {scan} AS target '
+                        f'JOIN "{src}" AS source ON ({predicate})')
+            orphans = ""
+            if orphan_chg != "false":
+                orphans = (f" UNION SELECT target.{fcol} FROM {scan} AS target "
+                           f'ANTI JOIN "{src}" AS source ON ({predicate}) WHERE {orphan_chg}')
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
+                        f'SELECT f FROM "{hits}" WHERE chg{orphans}')
+            gone = [r[0] for r in cur.execute(f'SELECT DISTINCT f FROM "{touched}"').fetchall()]
+            # A touched file with a deletion vector: delta-rs rewrites it first, rows unchanged
+            # (dv_fallback, TEMPORARY); the source, already a table, is matched again.
+            new_version = dv_fallback.purge(cur, dt, path, gone, read_version=read_version,
+                                            operation="MERGE")
+            if new_version is None:
+                break
+            read_version = new_version
+            scan = cow.scan(path, read_version)
         keys = [sort_by] if isinstance(sort_by, str) and sort_by != "auto" else (
             list(sort_by) if isinstance(sort_by, (list, tuple)) else [])
         order = ", ".join(quote_ident(c) for c in keys) or None   # keep the table's sort key
@@ -2909,13 +2924,22 @@ def cow_rewrite(cur, path: str, *, where: Optional[str], replaces: Optional[str]
         pred += " AND " + _cow_changes(list(changes.items()), types)
     touched, rows = tmp_name("cowfiles", path), tmp_name("cowrows", path)
     try:
-        cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
-                    f"{with_prefix}SELECT DISTINCT {fcol} AS f FROM {scan} WHERE {pred}")
-        gone = [r[0] for r in cur.execute(f'SELECT f FROM "{touched}"').fetchall()]
-        if not gone:
-            return True        # nothing matched: no rewrite, no commit (as delta-rs skips empty DML)
-        if not remove_all:     # TRUNCATE overwrites: delta-rs derives its removes, vectors included
-            cow.refuse_dv_files(cur, dt, gone, operation)
+        while True:
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
+                        f"{with_prefix}SELECT DISTINCT {fcol} AS f FROM {scan} WHERE {pred}")
+            gone = [r[0] for r in cur.execute(f'SELECT f FROM "{touched}"').fetchall()]
+            if not gone:
+                return True    # nothing matched: no rewrite, no commit (as delta-rs skips empty DML)
+            if remove_all:     # TRUNCATE overwrites: delta-rs derives its removes, vectors included
+                break
+            # A touched file with a deletion vector: delta-rs rewrites it first, rows unchanged
+            # (dv_fallback, TEMPORARY), and the statement runs again on the version that left.
+            new_version = dv_fallback.purge(cur, dt, path, gone, read_version=read_version,
+                                            operation=operation)
+            if new_version is None:
+                break
+            read_version = new_version
+            scan = cow.scan(path, read_version, alias)
         # The touched files' rows, with their position (see cow.write_files: the rewrite keeps it).
         if remove_all:
             # Every row goes: an overwrite that adds nothing — delta-rs removes every live file

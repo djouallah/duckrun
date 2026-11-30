@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **A table with deletion vectors takes every MERGE / UPDATE / DELETE / REPLACE WHERE.** A rewrite
+  that touched a file carrying a vector (Spark / Fabric write them) was refused, because the commit
+  API cannot remove that file with its vector (delta-rs#5131). delta-rs now rewrites those files
+  first, rows unchanged, in a commit of their own (`duckrun.operation` = `REWRITE DELETION VECTORS
+  (...)`), and the statement then runs as usual on the version that left. duckrun still never writes
+  a deletion vector. Temporary: `dv_fallback.py` goes once the commit API can do it.
+
 ## [0.6.3]
 
 ### Fixed

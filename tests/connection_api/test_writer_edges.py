@@ -5,6 +5,7 @@ DuckDB's delta_scan — so a commit that only one reader understands fails here.
 import json
 import os
 import sys
+from datetime import date
 from decimal import Decimal
 
 import deltalake
@@ -453,31 +454,165 @@ def test_deletion_vector_feature_without_vectors_rewrites(c):
 _DV_FIXTURE = os.path.join(os.path.dirname(__file__), "data", "table_with_dv_small")
 
 
-def test_rewrite_touching_a_file_with_a_deletion_vector_is_refused(c):
+_DV_FILE = "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
+_DV_LIVE = list(range(1, 9))          # values 0-9, with 0 and 9 deleted by the vector
+
+
+def _dv_copy(c, name):
     import shutil
-    shutil.copytree(_DV_FIXTURE, _p(c, "dvt"))
+    shutil.copytree(_DV_FIXTURE, _p(c, name))
     c.refresh()
-    assert c.sql("select count(*) from dvt").fetchall() == [(8,)]   # 10 rows, 2 deleted by DV
+    assert c.sql(f"select count(*) from {name}").fetchall() == [(8,)]
+
+
+def _removes(path):
+    """Every remove action in the JSON log: (file name, carries a deletion vector)."""
+    out = []
+    for f in sorted(os.listdir(os.path.join(path, "_delta_log"))):
+        if f.endswith(".json"):
+            for line in open(os.path.join(path, "_delta_log", f), encoding="utf-8"):
+                a = json.loads(line)
+                if "remove" in a:
+                    out.append((a["remove"]["path"].rsplit("/", 1)[-1],
+                                bool(a["remove"].get("deletionVector"))))
+    return out
+
+
+@pytest.mark.parametrize("stmt, want", [
+    ("delete from {t} where value = 5", [v for v in _DV_LIVE if v != 5]),
+    ("update {t} set value = 50 where value = 5", [50 if v == 5 else v for v in _DV_LIVE]),
+    ("update {t} set value = {t}.value * 10 where {t}.value in (select 5)",
+     [50 if v == 5 else v for v in _DV_LIVE]),
+    ("with k as (select 5 v) delete from {t} where value in (select v from k)",
+     [v for v in _DV_LIVE if v != 5]),
+    ("merge into {t} using (select 5 value union all select 77) s on {t}.value = s.value "
+     "when matched then delete when not matched then insert *",
+     [v for v in _DV_LIVE if v != 5] + [77]),
+    ("insert into {t} replace where value = 5 select 55 - 50 value", _DV_LIVE),
+])
+def test_rewrite_touching_a_file_with_a_deletion_vector(c, stmt, want):
+    # The commit API cannot remove a file with its vector (delta-rs#5131), so delta-rs rewrites it
+    # first, rows unchanged (dv_fallback). The rows deleted by the vector (0, 9) never come back,
+    # the file is removed WITH its vector, and no file left carries one.
+    _dv_copy(c, "dvt")
     v = _version(c, "dvt")
-    for stmt in ("delete from dvt where value = 5", "update dvt set value = 50 where value = 5",
-                 "merge into dvt using (select 5 value) s on dvt.value = s.value "
-                 "when matched then delete",
-                 "insert into dvt replace where value = 5 select 5 value"):
-        with pytest.raises(cow.Unsupported, match="deletion vector"):
-            c.sql(stmt)
-    assert _version(c, "dvt") == v
-    files = set(os.listdir(_p(c, "dvt")))                       # nothing written by the refusals
-    assert files == set(os.listdir(_DV_FIXTURE))
+    c.sql(stmt.format(t="dvt"))
+    path = _p(c, "dvt")
+    assert _duck(c, "dvt") == _sorted([(i,) for i in want])
+    assert _sorted(c.sql("select value from dvt").fetchall()) == _sorted([(i,) for i in want])
+    assert (_DV_FILE, True) in _removes(path)          # Spark / Fabric drop the file too
+    dt = deltalake.DeltaTable(path)
+    assert dt.version() == v + 2                        # the no-change rewrite, then the statement
+    live = {os.path.basename(p) for p in dt.file_uris()}
+    assert _DV_FILE not in live
+    assert not cow.dv_files(duckdb.connect(), dt)
+
+
+def test_rewrite_not_touching_the_deletion_vector_file_commits_once(c):
+    _dv_copy(c, "dvt")
+    c.sql("insert into dvt values (100)")
+    v = _version(c, "dvt")
+    c.sql("delete from dvt where value = 100")          # only the appended file: no fallback
+    assert _version(c, "dvt") == v + 1
+    assert _duck(c, "dvt") == _sorted([(i,) for i in _DV_LIVE])
+
+
+def test_deletion_vector_table_appends_compacts_and_truncates(c):
+    _dv_copy(c, "dvt")
     # Appends work; OPTIMIZE compacts them and leaves the file with the vector as it is.
     c.sql("insert into dvt values (100)")
     c.sql("insert into dvt values (101)")
     c.sql("optimize dvt")
     live = {os.path.basename(p) for p in deltalake.DeltaTable(_p(c, "dvt")).file_uris()}
-    assert "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet" in live
+    assert _DV_FILE in live
     assert len(live) == 2
-    assert _duck(c, "dvt") == _sorted([(i,) for i in range(1, 9)] + [(100,), (101,)])
+    assert _duck(c, "dvt") == _sorted([(i,) for i in _DV_LIVE] + [(100,), (101,)])
     c.sql("truncate table dvt")                                 # an overwrite: delta-rs removes it
     assert c.sql("select count(*) from dvt").fetchall() == [(0,)]
+
+
+# A Fabric Spark table (Spark 4.1 / Delta 4.2): region, sale_date, channel, qty, amount over three
+# files. Files 1 and 2 are the same slice (east / 2026-01-01 / web / 1, so every non-float column is
+# equal across them) and each has a deletion vector (amount 1.5 and 11.5 deleted). File 3 (west) has
+# none. See data/README.md.
+_DVM_FIXTURE = os.path.join(os.path.dirname(__file__), "data", "table_with_dv_multi")
+_DVM_DV_FILES = {"part-00000-0fda156f-87ab-47e2-93fe-72ef222bde2d-c000.snappy.parquet",
+                 "part-00000-e42e1226-80fd-4f1a-9f9a-bbfcdbd19af5-c000.snappy.parquet"}
+_DVM_PLAIN_FILE = "part-00000-8f514da9-c72c-4b3f-856a-20c24463d153-c000.snappy.parquet"
+_DVM_COLS = ["region", "sale_date", "channel", "qty", "amount"]
+
+
+def _dvm_live():
+    east = [("east", date(2026, 1, 1), "web", 1, a)
+            for a in (2.5, 3.5, 4.5, 5.5, 6.5, 12.5, 13.5, 14.5, 15.5, 16.5)]
+    west = [("west", date(2026, 1, 2), "store", q, a)
+            for q, a in ((2, 21.5), (3, 22.5), (4, 23.5), (5, 24.5))]
+    return east + west
+
+
+def _dvm_copy(c, name):
+    import shutil
+    shutil.copytree(_DVM_FIXTURE, _p(c, name))
+    c.refresh()
+    assert _sorted(c.sql(f"select * from {name}").fetchall()) == _sorted(_dvm_live())
+
+
+def _with(rows, amount, **set_):
+    i = _DVM_COLS.index
+    return [tuple(set_.get(k, r[i(k)]) for k in _DVM_COLS) if r[i("amount")] == amount else r
+            for r in rows]
+
+
+_EAST_ROW = "'east' region, DATE '2026-01-01' sale_date, 'web' channel, 1 qty"
+
+
+@pytest.mark.parametrize("stmt, want", [
+    ("delete from {t} where amount = 3.5",
+     lambda r: [x for x in r if x[4] != 3.5]),
+    ("update {t} set qty = 9 where amount in (3.5, 13.5)",
+     lambda r: _with(_with(r, 3.5, qty=9), 13.5, qty=9)),
+    ("update {t} set channel = 'app', qty = qty + 1 where amount > 5 and region = 'east'",
+     lambda r: [(x[0], x[1], "app", x[3] + 1, x[4]) if x[0] == "east" and x[4] > 5 else x
+                for x in r]),
+    ("merge into {t} using (select " + _EAST_ROW + ", 13.5 amount union all "
+     "select 'north', DATE '2026-01-03', 'web', 2, 99.5) s on {t}.amount = s.amount "
+     "when matched then delete when not matched then insert *",
+     lambda r: [x for x in r if x[4] != 13.5]
+     + [("north", date(2026, 1, 3), "web", 2, 99.5)]),
+    ("insert into {t} replace where amount = 4.5 select " + _EAST_ROW.replace("1 qty", "7 qty")
+     + ", 4.5 amount",
+     lambda r: _with(r, 4.5, qty=7)),
+])
+def test_rewrite_of_a_multi_file_deletion_vector_table(c, stmt, want):
+    # Both vector files share every key column, and the table has four matchable columns: the
+    # no-change rewrite (dv_fallback) must match on all of them, see each target row once, and
+    # leave the rows exactly as they were. The deleted rows (1.5, 11.5) never come back.
+    _dvm_copy(c, "dvm")
+    v = _version(c, "dvm")
+    c.sql(stmt.format(t="dvm"))
+    path = _p(c, "dvm")
+    expected = _sorted(want(_dvm_live()))
+    assert _both(c, "dvm", _DVM_COLS) == expected
+    assert _sorted(c.sql("select * from dvm").fetchall()) == expected
+    removed = _removes(path)
+    for f in _DVM_DV_FILES:
+        assert (f, True) in removed                      # removed WITH its vector
+    dt = deltalake.DeltaTable(path)
+    assert dt.version() == v + 2                         # the no-change rewrite, then the statement
+    live = {os.path.basename(p) for p in dt.file_uris()}
+    assert not live & _DVM_DV_FILES
+    assert not cow.dv_files(duckdb.connect(), dt)
+
+
+def test_rewrite_of_the_file_without_a_vector_leaves_the_vector_files_alone(c):
+    _dvm_copy(c, "dvm")
+    v = _version(c, "dvm")
+    c.sql("update dvm set qty = 0 where region = 'west'")
+    assert _version(c, "dvm") == v + 1                   # no fallback commit
+    live = {os.path.basename(p) for p in deltalake.DeltaTable(_p(c, "dvm")).file_uris()}
+    assert _DVM_DV_FILES <= live and _DVM_PLAIN_FILE not in live
+    want = [(x[0], x[1], x[2], 0, x[4]) if x[0] == "west" else x for x in _dvm_live()]
+    assert _both(c, "dvm", _DVM_COLS) == _sorted(want)
 
 
 def test_append_only_table_takes_inserts_and_refuses_everything_that_removes(c):

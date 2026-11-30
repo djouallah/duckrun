@@ -45,4 +45,6 @@ short version:
 - It's fine to run tests locally for this project.
 - Keep duckrun **boring**: prefer the dull, idiomatic solution. The only intentional bet
   is the core split: DuckDB writes every data file, and delta-rs (the `deltalake` package) only
-  reads the log and commits, because nothing else commits Delta from Python.
+  reads the log and commits, because nothing else commits Delta from Python. One temporary
+  exception: `dv_fallback.py` has delta-rs rewrite a file that carries a deletion vector (rows
+  unchanged) before a rewrite of it, until delta-rs#5131 lets the commit API remove it.
