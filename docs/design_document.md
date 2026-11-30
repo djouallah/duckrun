@@ -1,23 +1,23 @@
-# Design: Delta-backed dbt materializations via delta-rs + `delta_scan` views
+# Design: DuckDB writes, delta-rs commits, `delta_scan` views read
 
 ## Context
 
-duckrun is **glue over DuckDB + dbt-duckdb + delta-rs**. It exists to give dbt Delta Lake support, writing through delta-rs, and to expose the same engine as a SQL-first notebook API (`conn.sql(...)`). It is not an engine and not a DataFrame library: no transform builder, no second SQL dialect; transforms are DuckDB SQL.
+duckrun is **glue over DuckDB + dbt-duckdb + delta-rs**. It exists to give dbt Delta Lake support and to expose the same engine as a SQL-first notebook API (`conn.sql(...)`). It is not an engine and not a DataFrame library: no transform builder, no second SQL dialect; transforms are DuckDB SQL.
 
-All state lives in Delta Lake. Every write goes through delta-rs (`engine.py` + `delta_plugin.py`); DuckDB only reads and runs model logic. Each Delta table is surfaced to dbt as a `delta_scan` view named `database.schema.identifier`, which is what makes `{{ this }}`, `ref()` and `is_incremental()` resolve against real Delta tables across separate `dbt build` processes. Views are recreated at run start by discovering tables on disk, and a table built mid-run becomes visible when its own materialization recreates the view. `location` is deterministic: `root_path/<schema>/<identifier>` or `config(location=…)`.
+All state lives in Delta Lake. DuckDB runs the model logic and writes every parquet file (`cow.write_files`: one `COPY … TO parquet` in a fixed read layout); delta-rs reads the `_delta_log` and commits the new files and the files they replace as one transaction (`create_write_transaction`). `engine.py` + `delta_plugin.py` drive both. Each Delta table is surfaced to dbt as a `delta_scan` view named `database.schema.identifier`, which is what makes `{{ this }}`, `ref()` and `is_incremental()` resolve against real Delta tables across separate `dbt build` processes. Views are recreated at run start by discovering tables on disk, and a table built mid-run becomes visible when its own materialization recreates the view. `location` is deterministic: `root_path/<schema>/<identifier>` or `config(location=…)`.
 
 ## Why these choices
 
-- **delta-rs, not DuckDB's Delta writer.** DuckDB's writer is blind `INSERT` only — no `UPDATE` / `DELETE` / `MERGE` — and its direction is writing through Unity Catalog, which defeats Delta's filesystem simplicity.
+- **DuckDB writes the files, delta-rs only commits.** DuckDB's own Delta writer is blind `INSERT` only (no `UPDATE` / `DELETE` / `MERGE`) and its direction is writing through Unity Catalog, which defeats Delta's filesystem simplicity. So duckrun does the rewrite itself in DuckDB (copy-on-write: read the touched files, write their replacements) and hands delta-rs only the add / remove actions, because nothing else commits Delta from Python. DuckDB does the join, the spill and the parquet encoding; delta-rs runs no query of its own (one temporary exception, the deletion-vector fallback, is under Tradeoffs).
 - **Delta as the write format.** Iceberg writers still need to mature; a POC stalled on table maintenance. `connect(format='iceberg')` reads and writes a Fabric Lakehouse's Iceberg REST catalog through DuckDB natively, with none of the machinery on this page involved.
-- **A separate adapter, not a dbt-duckdb PR.** Writing Delta needs the `deltalake` package, and dbt-duckdb deliberately keeps its dependency footprint minimal.
+- **A separate adapter, not a dbt-duckdb PR.** Committing Delta needs the `deltalake` package, and dbt-duckdb deliberately keeps its dependency footprint minimal.
 - **A `delta_scan` view, not per-table `ATTACH (TYPE delta)`.** A single-table attach is its own catalog and cannot sit inside dbt's three-part `lake.mart.dim_duid`, so `{{ this }}` would not resolve; a view can be created with the exact name dbt expects and always reads the latest `_delta_log` snapshot, which `is_incremental()` needs.
 
 ## The invariant
 
 | Concern            | Mechanism                                                        |
 |--------------------|-----------------------------------------------------------------|
-| Write Delta        | delta-rs (`engine.write_delta` / `engine.merge_delta`)            |
+| Write Delta        | DuckDB `COPY` (`cow.write_files`), then one delta-rs commit (`create_write_transaction`) |
 | Read a Delta table | `delta_scan('<location>')`                                       |
 | `{{ this }}` / `ref()` / `is_incremental()` | a DuckDB **view** `db.schema.id` over `delta_scan('<location>')` |
 | New table mid-run  | `CREATE OR REPLACE VIEW …` — no attach                           |
@@ -36,7 +36,7 @@ Relations are returned with `type=Table` — the physical object is a view, but 
 
 ### 2. Materialization (`_delta_core.sql`)
 
-`duckrun__build_delta()`: if the Delta table exists, pre-register `{{ this }}` as a `delta_scan` view *before* `run_hooks`, so pre-hooks and the model's own self-reference resolve on the run-phase connection; create the schema; stage the model as a view; hand it to the delta-rs plugin; drop the staging view; then `create or replace view {{ target_relation }} as select * from delta_scan('<location>')` and `persist_docs`. A new table is immediately visible to downstream `ref()` in the same run. `table.sql`, `incremental.sql` and `delta.sql` all call it.
+`duckrun__build_delta()`: if the Delta table exists, pre-register `{{ this }}` as a `delta_scan` view *before* `run_hooks`, so pre-hooks and the model's own self-reference resolve on the run-phase connection; create the schema; stage the model as a view; hand it to the duckrun plugin, which writes it with DuckDB and commits it with delta-rs; drop the staging view; then `create or replace view {{ target_relation }} as select * from delta_scan('<location>')` and `persist_docs`. A new table is immediately visible to downstream `ref()` in the same run. `table.sql`, `incremental.sql` and `delta.sql` all call it.
 
 ### 2b. Plugin reads on the model's cursor (`delta_plugin.py`)
 
@@ -52,16 +52,16 @@ The effective limit (`_effective_mem_limit_bytes`) is the tightest of physical R
 
 ## Cross-process state
 
-1. **Empty store**: discovery finds nothing → `is_incremental()` false → delta-rs overwrites; each model ends as a `delta_scan` view.
-2. **Populated store, fresh process**: discovery caches existing tables → `is_incremental()` true; the materialization pre-registers `{{ this }}`; incremental models merge / append via delta-rs.
+1. **Empty store**: discovery finds nothing → `is_incremental()` false → the model is written as a new table; each model ends as a `delta_scan` view.
+2. **Populated store, fresh process**: discovery caches existing tables → `is_incremental()` true; the materialization pre-registers `{{ this }}`; incremental models merge / append, pinned to the version read.
 
 ## Tradeoffs
 
-Two engines across one write cost what a single native engine would not:
+Two libraries across one write still cost something a single native engine would not:
 
-- **Memory across two independent systems is a hack.** No shared allocator; a static pin plus per-merge caps derived from a cgroup-aware limit. Size the merge cap wrong and you starve the pool (`Resources exhausted`) or get OOM-killed. One engine spills against its own true peak and needs no tuning constant.
-- **The Arrow bridge is not truly zero-copy.** DuckDB's vector format is not Arrow, so producing the stream materializes results into Arrow buffers first.
-- **Arrow in memory is uncompressed.** Data crosses the boundary raw, then delta-rs re-encodes and compresses it.
-- **Two Parquet readers.** DuckDB reads via `delta_scan`; delta-rs reads and writes the log and files independently.
+- **delta-rs's commit API has gaps.** `create_write_transaction` takes add and remove actions and nothing else, so duckrun refuses what it cannot commit correctly: row-level changes on a change-data-feed table (no change files), rows into an identity column (its high-water mark lives in the schema), and removing a file that carries a deletion vector (a remove action has no field for it). The last one is worked around: delta-rs rewrites that file first, rows unchanged, until delta-rs#5131 lands (`dv_fallback.py`).
+- **The fence is a version check, not a conflict check.** The commit carries no read-set, so any commit since the version read refuses a MERGE / UPDATE / DELETE, even one that touched other files. See [Snapshot isolation](snapshot-isolation.md).
+- **A compaction is recorded as `WRITE`.** The commit API has no `OPTIMIZE` operation; `dataChange=false` on every action is what tells readers no data moved.
+- **Two log readers.** DuckDB reads the table through duckdb-delta's `delta_scan`; delta-rs reads the same `_delta_log` independently to commit.
 
-A single native engine reading and writing Delta would win on the write path and on predictability. It does not exist for the upsert workloads this adapter serves, so the boundary is a deliberate, temporary cost: writes are isolated behind delta-rs and reads behind `delta_scan`, so the writer can be swapped later without touching the read/state model.
+A single native engine reading and writing Delta with full MERGE support would remove all of this. Until one exists for Python, the boundary stays where it is: DuckDB writes the data and delta-rs commits it, so either side can be swapped without touching the other.

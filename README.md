@@ -9,10 +9,10 @@
 > **Disclaimer:** This is a personal project. It is
 > not affiliated with, endorsed by, or supported by any employer or vendor.
 
-**duckrun** runs SQL in [DuckDB](https://duckdb.org/) and reads/writes
-[**Delta Lake**](https://delta-io.github.io/delta-rs/) via delta-rs — locally or on OneLake / S3 /
-GCS / ADLS. It's just glue: **DuckDB executes · delta-rs materializes · Arrow bridges · dbt
-orchestrates**. Two ways to use it:
+**duckrun** runs SQL in [DuckDB](https://duckdb.org/) over
+[**Delta Lake**](https://delta.io/) tables — locally or on OneLake / S3 / GCS / ADLS. It's just
+glue: **DuckDB executes and writes the parquet · [delta-rs](https://github.com/delta-io/delta-rs)
+commits it · dbt orchestrates**. Two ways to use it:
 
 - **`connect()`** — a notebook helper to query and write Delta straight from SQL (this page);
 - a **[dbt adapter](docs/dbt-adapter.md)** that materializes models as Delta tables.
@@ -54,10 +54,10 @@ Need to **write**? Opt in with `read_only=False` — everything is SQL:
 ```python
 conn = duckrun.connect("abfss://…/Tables/dbo", read_only=False)
 
-# write Delta straight from SQL — CREATE TABLE AS routes to delta-rs
+# write Delta straight from SQL — DuckDB writes the files, delta-rs commits them
 conn.sql("CREATE OR REPLACE TABLE clean_orders AS SELECT * FROM orders WHERE amount > 0")
 
-# raw DML routes to delta-rs (insert / update / delete / alter / drop)
+# raw DML works the same way (insert / update / delete / alter / drop)
 conn.sql("delete from clean_orders where amount = 0")
 
 # upsert — snapshot-pinned automatically, nothing extra to pass

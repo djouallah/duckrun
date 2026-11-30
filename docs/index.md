@@ -20,7 +20,7 @@ conn = duckrun.connect("<ws>/<lakehouse>.Lakehouse/dbo", read_only=False)
 
 conn.attach("<ws>/<warehouse>.Warehouse", name="wh", read_only=True)
 
-# write a Delta table with plain SQL — CREATE TABLE AS SELECT routes to delta-rs
+# write a Delta table with plain SQL — DuckDB writes the parquet, delta-rs commits it
 conn.sql("""
   CREATE OR REPLACE TABLE daily_revenue AS
   SELECT d.order_date, sum(f.amount) AS revenue

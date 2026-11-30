@@ -12,11 +12,11 @@ Every still-failing test falls into one of these categories:
   (`TestSimpleMaterializationsDuckDB::test_base`, `changing_relation_type`) have nowhere durable to
   land. Rewriting Delta data on a materialization change is deliberately not done.
 - **Deliberate rejection of silently-divergent merge configs.** `merge_on_using_columns` and a clause
-  `action: error` have no delta-rs equivalent, so duckrun raises instead of running something else;
+  `action: error` are not implemented, so duckrun raises instead of running something else;
   `test_ducklake_valid_single_update` stays red on purpose. `merge_clauses` and
   `merge_update_set_expressions` are translated and pass.
-- **delta-rs and DuckDB limits.** `sync_all_columns` needs column drops, which delta-rs cannot do
-  (schema evolution is add-only); `QuotingFalse` expects a compile error for unquoted identifiers
+- **Add-only schema evolution and DuckDB limits.** `sync_all_columns` needs column drops, which
+  duckrun's schema evolution does not do (it is add-only); `QuotingFalse` expects a compile error for unquoted identifiers
   with spaces, which DuckDB permits.
 
 <!-- CONFORMANCE:START -->
@@ -59,7 +59,7 @@ Every still-failing test falls into one of these categories:
 
 | Capability | | Notes |
 | --- | :-: | --- |
-| `materialized='table'` (overwrite) | ✅ | full rewrite each run (delta_rs overwrite) |
+| `materialized='table'` (overwrite) | ✅ | full rewrite each run (DuckDB writes, delta-rs commits) |
 | first run / `--full-refresh` | ✅ | overwrites |
 | `append` | ✅ | append; auto-fenced when the model reads `{{ this }}` (else a blind append); default when no `unique_key` |
 | `merge` (upsert) | ✅ | update matched + insert new, on `unique_key`; default with `unique_key` |
@@ -67,14 +67,15 @@ Every still-failing test falls into one of these categories:
 | `merge_update_columns` | ✅ | update only the listed columns on match |
 | `merge_exclude_columns` | ✅ | update every column except the listed ones |
 | `incremental_predicates` | ✅ | AND-ed into the merge condition (merge strategy) |
-| `merge_update_condition` / `merge_insert_condition` | ✅ | honored as delta_rs per-clause predicates (gate which rows update / insert) |
-| `on_schema_change='append_new_columns'` | ✅ | new columns added via delta_rs schema evolution |
+| `merge_update_condition` / `merge_insert_condition` | ✅ | honored as per-clause predicates (gate which rows update / insert) |
+| `on_schema_change='append_new_columns'` | ✅ | new columns added in a metadata-only commit before the write |
 | `on_schema_change='fail'` | ✅ | raises if the model's columns drift from the table |
 | `partition_by` | ✅ | Delta partition columns |
-| `on_schema_change='sync_all_columns'` | ⚠️ | **add-only** — delta_rs can't drop columns |
-| `delete+insert` | ✅ | true delete+insert (duplicate-tolerant): delete the matched keys, insert every incoming row, committed as one **fenced overwrite** pinned to the version read (delta_rs has no two-commit delete+insert) |
+| `on_schema_change='sync_all_columns'` | ⚠️ | **add-only** — columns are never dropped |
+| `delete+insert` | ✅ | true delete+insert (duplicate-tolerant): delete the matched keys, insert every incoming row, committed as one **fenced overwrite** pinned to the version read |
 | `microbatch` strategy | ✅ | per-batch **atomic replaceWhere** on the `event_time` window (single Delta commit, snapshot-pinned) |
-| `merge_clauses` / `merge_update_set_expressions` / `merge_on_using_columns` | ❌ | dbt-duckdb-specific, no delta_rs equivalent — **rejected** with a clear error, never silently ignored |
+| `merge_clauses` / `merge_update_set_expressions` | ✅ | dbt-duckdb's custom clause list / per-column `SET`, run as a copy-on-write MERGE |
+| `merge_on_using_columns`, clause `action: error` | ❌ | **rejected** with a clear error, never silently ignored |
 | model contracts — column name/type/count | ✅ | enforced via dbt's `assert_columns_equivalent` preflight before the write |
 | constraints — `not null` | ✅ | pre-write guard on the staged rows; a null fails the run and leaves the prior table intact |
 | constraints — `check` / `primary_key` / `foreign_key` | ❌ | not enforceable against a `delta_scan` view; declared but not checked |

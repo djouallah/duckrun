@@ -98,7 +98,7 @@ p.ctes("mart", ephemeral=False)            # ['base', 'final'] — hides them fr
 
 ## Read-only
 
-The session cannot write: its cursor has no route to delta-rs, so a write lands on the read-only
+The session cannot write: its cursor has no route to the Delta writer, so a write lands on the read-only
 `delta_scan` view and DuckDB refuses it. `COPY … TO` and `EXPORT DATABASE` are refused too, since
 they write files wherever the session's credentials reach. Scratch objects stay allowed; they live in
 the in-memory catalog and never reach the lakehouse.

@@ -5,7 +5,7 @@ hide:
 
 # duckrun dbt adapter
 
-duckrun is a thin wrapper around [`dbt-duckdb`](https://github.com/duckdb/dbt-duckdb): views, seeds, sources, tests, snapshots and the plugin ecosystem are inherited, and `table` / `incremental` write real Delta tables via delta-rs. The rationale is in the [design document](design_document.md).
+duckrun is a thin wrapper around [`dbt-duckdb`](https://github.com/duckdb/dbt-duckdb): views, seeds, sources, tests, snapshots and the plugin ecosystem are inherited, and `table` / `incremental` write real Delta tables: DuckDB writes the parquet, delta-rs commits it. The rationale is in the [design document](design_document.md).
 
 ## Install
 
@@ -181,7 +181,7 @@ The first run (or `--full-refresh`, or a missing table) overwrites. Later runs a
 
 ### `insert` — insert-only, computed in DuckDB
 
-Insert-only never removes a row, so duckrun computes "batch rows whose `unique_key` is not already present" as a DuckDB anti-join and commits `add` actions only. No existing file is rewritten, the target read is projected to the key columns, and the anti-join streams its result straight into the append — the increment is never copied into a staging table — where a delta-rs `MERGE` plans a join against the whole pinned target and does not fully spill. NULL keys insert, as with `IN`.
+Insert-only never removes a row, so duckrun computes "batch rows whose `unique_key` is not already present" as a DuckDB anti-join and commits `add` actions only. No existing file is rewritten, the target read is projected to the key columns, and the anti-join streams its result straight into the append — the increment is never copied into a staging table. NULL keys insert, as with `IN`.
 
 - **A batch that adds nothing writes no commit**; history records the write as `WRITE`, not `MERGE`.
 - **The append is always fenced**: it commits only if the table version is unchanged since the model started, else `CommitFailedError`.
@@ -250,7 +250,7 @@ on-run-start: "{{ register_upstream_external_models() }}"
 | `merge_update_columns`  | merge: update only these columns on match.                                   |
 | `merge_exclude_columns` | merge: update all columns **except** these on match.                         |
 | `merge_update_condition` / `merge_insert_condition` | merge: extra predicate AND-ed onto the matched-update / not-matched-insert clause (`target.` / `source.`, or `DBT_INTERNAL_DEST` / `DBT_INTERNAL_SOURCE`). `merge_insert_condition` also applies to `insert`, where it may reference only the source. |
-| `merge_clauses` / `merge_update_set_expressions` | merge: dbt-duckdb's custom clause list / per-column `SET` expressions, translated to delta-rs's TableMerger. Same spelling as upstream — `action` `update` / `delete` / `insert` / `do_nothing`, `mode` `by_name` / `by_position` / `star` / `explicit`, `condition`, `insert: {columns, values}`, `update: {include, exclude, set_expressions}`, `by: source` — with upstream's implicit defaults for an omitted `when_matched` / `when_not_matched`, so `{'when_matched': [{'action': 'do_nothing'}]}` is insert-only and takes the `insert` route. Rejected: `merge_on_using_columns` and `action: error`. |
+| `merge_clauses` / `merge_update_set_expressions` | merge: dbt-duckdb's custom clause list / per-column `SET` expressions, executed by DuckDB as a copy-on-write MERGE. Same spelling as upstream — `action` `update` / `delete` / `insert` / `do_nothing`, `mode` `by_name` / `by_position` / `star` / `explicit`, `condition`, `insert: {columns, values}`, `update: {include, exclude, set_expressions}`, `by: source` — with upstream's implicit defaults for an omitted `when_matched` / `when_not_matched`, so `{'when_matched': [{'action': 'do_nothing'}]}` is insert-only and takes the `insert` route. Rejected: `merge_on_using_columns` and `action: error`. |
 | `when_not_matched_by_source` | merge: duckrun's own top-level `merge_clauses` key (`update` with a `set` map / `delete` / `do_nothing`) for rows the source doesn't carry. A dict using it opts out of the implicit defaults above; use upstream's portable `{'by': 'source', …}` entry inside `when_not_matched` to keep both. |
 | `merge_max_spill_size`  | no effect since 0.6.0: DuckDB runs every MERGE under its pinned `memory_limit` and spills to its temp directory. Accepted with a warning. |
 | `merge_max_temp_directory_size` | no effect since 0.6.0. Accepted with a warning. |
@@ -292,19 +292,19 @@ sources:
 ## How it works
 
 1. dbt compiles the model SQL; the materialization stages it as a DuckDB view.
-2. A dbt-duckdb plugin (`store()`) hands the relation to deltalake over the Arrow C-stream interface, which `write_deltalake` / `DeltaTable.merge` consume natively.
+2. A dbt-duckdb plugin (`store()`) writes the relation with DuckDB (`COPY … TO parquet`; for a merge, DuckDB joins and rewrites only the touched files), then delta-rs commits the new and replaced files as one transaction, pinned to the version the model read.
 3. The model relation becomes a `delta_scan` view over the new Delta table.
 
 The adapter subclasses dbt-duckdb with `dependencies=['duckdb']`; only `table` and `incremental` are overridden.
 
 ## Table maintenance (compaction & vacuum)
 
-delta-rs has no post-commit maintenance of its own, so duckrun runs it inline after each write:
+Delta has no post-commit maintenance of its own, so duckrun runs it inline after each write. Compaction is a DuckDB rewrite of the small files, committed with `dataChange=false`; vacuum and log cleanup are delta-rs calls.
 
 | write | maintenance |
 |---|---|
 | `table` / overwrite | `vacuum` + metadata cleanup every run |
-| `append`, `merge`, `insert`, `microbatch`, `delete+insert` | `optimize.compact` + `vacuum` + cleanup once the small-file byte debt is worth it (≥8 files under half the target size AND ≥2× the target in small bytes) |
+| `append`, `merge`, `insert`, `microbatch`, `delete+insert` | compaction + `vacuum` + cleanup once the small-file byte debt is worth it (≥8 files under half the target size AND ≥2× the target in small bytes) |
 
 Every table duckrun creates is stamped `delta.checkpointInterval = 10` (delta-rs's default is 100), creation-only. Every `vacuum` uses delta-rs's safe retention (7 days), so a file a concurrent reader may still be reading is never deleted; a superseded file lingers for that window.
 

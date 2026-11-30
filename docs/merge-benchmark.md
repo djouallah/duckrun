@@ -3,16 +3,16 @@
 The `merge-spill` job in [`local_stress_tests.yml`](../.github/workflows/local_stress_tests.yml)
 builds a TPCH `lineitem` fact table (scale factor **10**, ~60M rows, the release gate) and runs
 several merge shapes against it — mixed upsert, insert-only, update-only, idempotent re-merge, and
-the full delta-rs clause set (CDC delete+update+insert, by-source delete, expression update) — plus
+the full MERGE clause set (CDC delete+update+insert, by-source delete, expression update) — plus
 a plain `append` and `overwrite` of the same batch for comparison. Everything goes through
 `duckrun.connect()` + `conn.sql(...)` on a GitHub-hosted runner (~16 GB RAM) with duckrun's shipping
 memory defaults, and every UPDATE / INSERT / DELETE is checked for correctness. The latest scorecard
 is below; every run appends a line to the [run history](merge-benchmark-history.md).
 
-**`Insert-only` no longer measures delta-rs**: an insert-only merge removes no row, so duckrun
-routes it — from SQL and dbt alike — to a DuckDB anti-join committed as a plain append (see
-[`insert`](dbt-adapter.md#insert-insert-only-computed-in-duckdb)). Every other row exercises
-delta-rs's merge.
+Every MERGE runs in DuckDB (copy-on-write: it joins the batch against the pinned target and rewrites
+only the files a changed row lands in) and delta-rs commits the file swap. An insert-only merge
+removes no row, so duckrun routes it, from SQL and dbt alike, to a DuckDB anti-join committed as a
+plain append (see [`insert`](dbt-adapter.md#insert-insert-only-computed-in-duckdb)).
 
 <!-- MERGE:START -->
 

@@ -1,6 +1,6 @@
 site_name: duckrun
 site_description: >-
-  duckrun runs SQL in DuckDB and reads/writes Delta Lake via delta-rs — a notebook
+  duckrun runs SQL in DuckDB over Delta Lake: DuckDB writes the parquet, delta-rs commits it — a notebook
   connect() helper and a dbt adapter, locally or on OneLake / S3 / GCS / ADLS.
 site_url: https://djouallah.github.io/duckrun/
 repo_url: https://github.com/djouallah/duckrun
@@ -11,7 +11,7 @@ site_dir: site
 # previous site — and the example pages dropped in at the root — resolve unchanged.
 use_directory_urls: false
 copyright: >-
-  duckrun — DuckDB executes · delta-rs materializes · Arrow bridges · dbt orchestrates.
+  duckrun — DuckDB executes and writes · delta-rs commits · dbt orchestrates.
 
 theme:
   name: material

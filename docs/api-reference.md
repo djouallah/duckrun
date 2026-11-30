@@ -55,7 +55,7 @@
 
 ## Delta SQL extensions
 
-Everything through `conn.sql()` is DuckDB SQL; duckrun only routes the write DML to delta-rs. The
+Everything through `conn.sql()` is DuckDB SQL; for write DML DuckDB writes the files and delta-rs commits them. The
 few Delta-specific spellings DuckDB has no syntax for — `SORTED BY AUTO`, `REPLACE WHERE`,
 `WITH SCHEMA EVOLUTION`, `DESCRIBE DETAIL` / `HISTORY`, `RESTORE TABLE` — and the repurposed `VACUUM`
 are listed once, on the [Connection API](connection-api.md#its-just-duckdb-sql) page; the write-DML

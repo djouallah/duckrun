@@ -1,17 +1,25 @@
 # Overview
 
 duckrun is **glue over DuckDB + delta-rs + dbt-duckdb**: a notebook `connect()` for SQL over Delta,
-and a dbt adapter that materializes models as Delta tables, on one engine split.
+and a dbt adapter that materializes models as Delta tables.
 
 ## How it works
 
-DuckDB runs every query and reads Delta through `delta_scan` views; delta-rs handles every write;
-an Arrow C-stream bridges them; dbt orchestrates on top.
+DuckDB does the work: it runs every query, reads Delta through `delta_scan` views, and writes every
+parquet file (`COPY … TO parquet`), MERGE / UPDATE / DELETE rewrites and compaction included.
+delta-rs does only what nothing else can do from Python: it reads the `_delta_log` and commits the
+new files and the files they replace as one transaction. dbt orchestrates on top.
 
-![duckrun architecture: DuckDB executes SQL and reads Delta via delta_scan; an Arrow C-stream bridges to delta-rs, which handles every write and commits against the read version (OCC); dbt orchestrates on top](architecture.png)
+```mermaid
+flowchart LR
+    sql["SQL / dbt model"] --> duck["DuckDB<br/>executes · reads via delta_scan<br/>writes the parquet files"]
+    duck -->|"file actions<br/>add · remove"| drs["delta-rs<br/>reads the log · commits<br/>pinned to version N"]
+    drs -->|"commit N+1, or<br/>CommitFailedError"| tbl[("Delta table<br/>local · OneLake · S3 · GCS · ADLS")]
+    tbl -.->|"delta_scan(…, version ⇒ N)"| duck
+```
 
-Writes are **snapshot-pinned**: the read is fixed at `delta_scan(…, version => N)` and the write
-commits against `N`, so a concurrent commit is rejected with `CommitFailedError` instead of silently
+Writes are **snapshot-pinned**: the read is fixed at `delta_scan(…, version => N)` and the commit is
+made against `N`, so a concurrent commit is rejected with `CommitFailedError` instead of silently
 overwriting a lost update.
 
 ![Two writers race on one table: Writer A reads v5 and computes; Writer B commits v6 in between; A's commit against v5 is rejected with CommitFailedError instead of silently overwriting B](snapshot-timeline.png)

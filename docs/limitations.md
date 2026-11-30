@@ -31,7 +31,7 @@ Everything else carries over: `DuckrunCredentials` subclasses dbt-duckdb's, so t
   - A **pre-existing** `timestamp_ntz` column is matched: appends / merges skip the coercion for it and warn once; a full rebuild (`--full-refresh` / `CREATE OR REPLACE`, and the `ALTER … DROP / RENAME COLUMN` rewrites) retypes it.
   - Timestamps nested in a `STRUCT` / `LIST` still land as `timestamp_ntz`.
   - A raw-SQL `INSERT` of a naive value into an existing tz-aware column keeps DuckDB's own cast semantics (session `TimeZone`).
-- **`get_stats` is slow on tables with deletion vectors.** `total_rows` subtracts the DV total to stay equal to `SELECT COUNT(*)`, and the only delta-rs API for that total expands every bitmap (~10 s on a 150M-row table). Only tables written by Fabric Warehouse / Spark carry DVs; delta-rs rewrites files instead.
+- **`get_stats` is slow on tables with deletion vectors.** `total_rows` subtracts the DV total to stay equal to `SELECT COUNT(*)`, and the only delta-rs API for that total expands every bitmap (~10 s on a 150M-row table). Only tables written by Fabric Warehouse / Spark carry DVs; duckrun never writes one.
 
 ## SQL DML (`conn.sql`)
 
@@ -54,7 +54,7 @@ The full matrix is in the [Connection API](connection-api.md#raw-sql-dml-through
 
 ## DuckDB catalog
 
-- **Delta tables are views.** DuckDB has no foreign-table abstraction, so each Delta table is a `CREATE VIEW` over `delta_scan(...)` and writes are routed to delta-rs at the cursor.
+- **Delta tables are views.** DuckDB has no foreign-table abstraction, so each Delta table is a `CREATE VIEW` over `delta_scan(...)`, and a write to it is intercepted at the cursor and run as a Delta write (DuckDB writes the files, delta-rs commits them).
 
 ## Materializations
 
@@ -73,7 +73,6 @@ The full matrix is in the [Connection API](connection-api.md#raw-sql-dml-through
 
 - **Some Delta tables can't be written.** DuckDB writes the files and delta-rs's commit API commits them; that API has no action for change files or for an identity column's high-water mark. So, before anything is written, duckrun refuses with the reason: MERGE / UPDATE / DELETE / REPLACE WHERE on a change-data-feed table; anything that removes rows from an append-only table (`CREATE OR REPLACE` and `TRUNCATE` included); writing rows into a table with identity columns; column mapping on a partitioned or nested table. A change-data-feed table still takes appends, overwrites and `TRUNCATE` (they add or remove whole files, which needs no change files); for a row-level change, turn the feed off first (`ALTER TABLE t SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')`). A rewrite of a file that carries a deletion vector (Spark / Fabric write them) works, in two commits: the commit API cannot remove that file with its vector (delta-rs#5131), so delta-rs rewrites it first with its rows unchanged, then the statement runs as usual. This is temporary. duckrun never writes a deletion vector, and `OPTIMIZE` leaves files that have one as they are. `OPTIMIZE … ZORDER BY` is refused: sort the table with `SORTED BY` instead.
 - **`merge` is the write path most likely to run out of memory.** A `MERGE` joins the batch against the whole pinned target and rewrites every file a changed row lands in, so its cost scales with the target's partition span, not the batch. For a key-level idempotent append use `incremental_strategy='insert'` (a DuckDB anti-join, no merge, no file rewritten). For a genuine upsert, keep each batch inside as few partitions as possible.
-- **delta-rs hard-codes a 100 GB merge disk-spill ceiling** (a merge that falls back to delta-rs). DataFusion's `DiskManager` caps on-disk spill at a flat 100 GB regardless of disk size, so a wide merge aborts with *"Resources exhausted … exceeded the allowable limit of 100.0 GB"* on a machine with terabytes free. duckrun sizes `max_temp_directory_size` to the spill disk's free space minus `min(20% of free, 8 GiB)` on every merge (override with `merge_max_temp_directory_size`). The real fix is layout: one partition per batch. See [MERGE at scale](merge-benchmark.md).
 
 ---
 

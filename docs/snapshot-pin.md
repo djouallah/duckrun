@@ -7,8 +7,8 @@ model runs, then anchors both sides of the run to it:
   `delta_scan('<location>', version => vB)` (the duckdb-delta `version => N` param, first
   shipped in duckdb 1.5.4; duckrun's floor is now 2.0.0), so the model SQL sees the table as of `vB`, not a drifted
   HEAD.
-- **Write pin** — the merge target is opened at the same `vB`, and delta-rs validates the commit
-  over the window `(vB, HEAD]`. A foreign commit inside that window makes the merge refuse.
+- **Write pin** — DuckDB writes the merged files from that same `vB` snapshot, and delta-rs commits
+  them against `vB` with no retry. A foreign commit since `vB` makes the merge refuse.
 
 Together this is single-snapshot MERGE semantics: the read and the write agree on one version
 of the table. Lakehouses don't guarantee a single writer (a job double-fires, two pipelines touch

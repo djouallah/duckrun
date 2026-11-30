@@ -21,8 +21,8 @@ RAM:
     -> overwrite_all       (~5% sample, table overwrite -- replaces the whole table)
 
 Each op's SQL lives in ``tests/performance/merge_spill/sql/<op>.sql`` (plain DuckDB, no Jinja):
-it builds the batch into a ``_batch`` TEMP table and applies the op via ``conn.sql(...)`` (the merge
-runs through delta_rs's spill cap + the per-merge DuckDB memory pin — the same engine core the dbt
+it builds the batch into a ``_batch`` TEMP table and applies the op via ``conn.sql(...)`` (DuckDB runs
+the merge under its pinned memory_limit and delta-rs commits it — the same engine core the dbt
 adapter uses). Batches are sampled with deterministic markers (l_quantity = -1 / -2, l_shipdate =
 2035) so the runner can verify the effect by querying the table.
 
@@ -166,8 +166,8 @@ class Bench:
         self.root = args.warehouse if args.warehouse else os.path.join(args.dir, "warehouse")
         self.schema = os.environ.get("DBT_SCHEMA", SCHEMA)
         self.gen = os.path.join(args.dir, "gen")
-        # Turn on the adapter's in-process memory profiler so each merge logs the DuckDB-vs-delta_rs
-        # (+Arrow) split for its write/merge (see engine.mem_profile).
+        # Turn on the adapter's in-process memory profiler so each merge logs its DuckDB memory
+        # (see engine.mem_profile).
         os.environ["DUCKRUN_MEM_PROFILE"] = "1"
         storage_options = {"bearer_token": os.environ.get("ONELAKE_TOKEN", "")} if self.remote else None
         if not self.remote:
@@ -221,7 +221,7 @@ class Bench:
     def run_op(self, model):
         """Apply one op: run every statement in sql/<model>.sql through conn.sql (the batch TEMP-table
         build + the MERGE / INSERT / overwrite), timing it and sampling this process's peak RSS. The
-        merge runs in-process via delta_rs (spill cap + per-merge DuckDB pin), so the sampler — not a
+        merge runs in-process in DuckDB (under its pinned memory_limit), so the sampler — not a
         child /proc poll — is what measures the merge's memory. Returns elapsed seconds."""
         sql_text = (SQL_DIR / f"{model}.sql").read_text(encoding="utf-8").replace("{schema}", self.schema)
         statements = _split_statements(sql_text)
@@ -320,7 +320,7 @@ class Bench:
                 "peak_mb": self.peak_mb,
                 "verify": f"table replaced with the {after:,}-row batch (no target scan)"}
 
-    # -- full-surface MERGE scenarios (delta_rs's complete clause set via raw conn.sql MERGE) —
+    # -- full-surface MERGE scenarios (the complete MERGE clause set via raw conn.sql MERGE) —
     #    LOCAL stress only; the OneLake job skips them to stay fast --
 
     def cdc(self, model):
@@ -401,15 +401,12 @@ def run(args):
     b.generate()
     target_rows = b.q(f"SELECT count(*) FROM read_parquet('{b.gen_glob()}')")
     eff = b.engine._effective_mem_limit_bytes()
-    cap = None  # no delta-rs merge pool since 0.6.0: DuckDB runs every MERGE under memory_limit
     print(f"== base lineitem: {target_rows:,} rows | effective_mem="
-          f"{None if eff is None else round(eff/1048576)}MB merge_cap="
-          f"{None if cap is None else round(cap/1048576)}MB ==", flush=True)
+          f"{None if eff is None else round(eff/1048576)}MB ==", flush=True)
 
     setup = {"duckdb_ver": duckdb.__version__, "deltalake_ver": deltalake.__version__,
              "sf": args.sf, "target_rows": target_rows,
-             "eff_mb": None if eff is None else round(eff/1048576),
-             "cap_mb": None if cap is None else round(cap/1048576)}
+             "eff_mb": None if eff is None else round(eff/1048576)}
 
     # Chain: seed each op from the prior, then apply the op.
     results = []
@@ -419,7 +416,7 @@ def run(args):
     b.seed("idempotent_remerge")
     b.run_op("idempotent_remerge")  # first increment (set-up); the reported run is the re-merge
     results.append(b.idempotent("idempotent_remerge"))
-    # Full-surface MERGE scenarios — the complete delta_rs clause set (matched delete + multi-clause,
+    # Full-surface MERGE scenarios — the complete MERGE clause set (matched delete + multi-clause,
     # by-source delete, arbitrary/CASE update expressions) at scale, each seeded from a big (sampled)
     # base. LOCAL stress only: skipped on the OneLake integration run (remote), which keeps the small
     # path-smoke job fast and is the wrong place for these heavy, whole-target merges.
@@ -497,16 +494,15 @@ def _build_card(setup, results, final_rows, peak, all_ok) -> str:
     peak_s = f"{peak:,} MB" if peak is not None else "n/a"
     L = ["## 🔀 Incremental MERGE test — duckrun on Delta Lake (via the connection API)", ""]
     L.append("**What this checks:** that duckrun MERGEs incremental batches into a large Delta "
-             "*fact* table **through the connection API** — a chain of `conn.sql(...)` MERGEs (the "
-             "delta_rs spill cap + the per-merge DuckDB memory pin) — applying UPDATEs and INSERTs "
+             "*fact* table **through the connection API** — a chain of `conn.sql(...)` MERGEs (DuckDB "
+             "rewrites the touched files under its pinned memory_limit, delta-rs commits) — applying UPDATEs and INSERTs "
              "correctly without being OOM-killed, and how the same shape compares against a plain "
              "`append` / `overwrite` (which never scan the target).")
     L += ["", "### Setup (the inputs)", "| | |", "|---|---|"]
-    L.append(f"| Engine | duckrun &middot; DuckDB {setup['duckdb_ver']} &middot; delta_rs {setup['deltalake_ver']} |")
+    L.append(f"| Engine | duckrun &middot; DuckDB {setup['duckdb_ver']} &middot; deltalake {setup['deltalake_ver']} (commits only) |")
     L.append(f"| Target fact table | TPCH `lineitem`, scale factor **{setup['sf']}** → **{setup['target_rows']:,} rows** |")
     L.append("| Primary key (merge on) | `(l_orderkey, l_linenumber)` |")
-    L.append(f"| Effective memory | {setup['eff_mb']} MB (runner RAM, no artificial limit) |")
-    L.append(f"| Merge spill cap | {setup['cap_mb']} MB — delta_rs `max_spill_size` |")
+    L.append(f"| Effective memory | {setup['eff_mb']} MB (runner RAM, no artificial limit); DuckDB `memory_limit` pinned to 85% of it |")
     L += ["", "### The operations (a chain — each builds on the previous)"]
     L.append("1. **Mixed upsert (~1% sample):** ~80% existing keys → UPDATE, ~20% key-shifted → INSERT.")
     L.append("2. **Insert-only (~5% sample):** key-shifted past max key, future `l_shipdate` (2035) → all INSERT.")
@@ -525,7 +521,7 @@ def _build_card(setup, results, final_rows, peak, all_ok) -> str:
              "removed; a read-modify-append on the SAME table is auto-fenced instead).")
     L.append("10. **Overwrite (no merge):** the table replaced by the batch — also no target scan/join.")
     L.append("")
-    L.append("_Operations 5–7 exercise delta-rs's full MERGE clause set and run on the LOCAL stress gate "
+    L.append("_Operations 5–7 exercise the full MERGE clause set and run on the LOCAL stress gate "
              "only; the OneLake path-smoke job skips them._")
     L += [""]
 

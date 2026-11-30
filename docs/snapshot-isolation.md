@@ -21,27 +21,22 @@ change: a **lost update**, no error. duckrun turns that into a loud failure (`Co
 ## The guarantee
 
 > A read-modify-write on a single table behaves as if it ran under **SNAPSHOT isolation**: pinned to
-> the version you read, and rejected if a *conflicting* change landed since.
+> the version you read, and rejected if the table moved since.
 
-The mechanism: pin the operation to the version you read, and let delta-rs's optimistic concurrency
-control (OCC) validate the commit against it. Only the table being **written** is fenced; a table you
-merely read is irrelevant. It is single-table — no `BEGIN TRAN`, no lock, no multi-table atomicity.
+The mechanism: DuckDB reads the table at the version you read (`delta_scan(…, version => V)`) and
+writes the new parquet files; delta-rs then commits the file actions as one transaction against
+`V` with `max_commit_retries=0`. A commit that landed since `V` makes it fail instead of rebasing
+onto HEAD. Only the table being **written** is fenced; a table you merely read is irrelevant. It is
+single-table: no `BEGIN TRAN`, no lock, no multi-table atomicity.
 
-## How it's enforced: two mechanisms
+## How it's enforced: one version compare-and-swap
 
-Both pin with `load_as_version(read_version)`. They differ in *how strict* the rejection is, and that
-difference is forced by the operation:
-
-| Operation | Mechanism | Fails when… |
-|---|---|---|
-| `MERGE`, `DELETE`, `UPDATE` | native OCC (`load_as_version` + the op) | a **conflicting** commit landed since `V` (same rows/files) |
-| self-referential append, `REPLACE WHERE`, sort-rewrite overwrite | strict version CAS (`load_as_version` + `max_commit_retries=0`) | **any** commit landed since `V` |
-
-Why the asymmetry: delete/update/merge have a real read-set, so delta-rs detects genuine conflicts and
-rebases non-conflicting commits. An append/overwrite reads *nothing* from the target, so
-`load_as_version` alone is inert (delta-rs would just rebase onto HEAD) — `max_commit_retries=0` is the
-only thing that makes it fail-loud. So a `DELETE` tolerates an unrelated concurrent append, while a
-fenced write fails on *any* movement. This is exactly how SQL Server SNAPSHOT behaves.
+Every fenced write, `MERGE` / `DELETE` / `UPDATE` included, is the same compare-and-swap: **any**
+commit since `V` fails it, conflicting or not. That is stricter than Spark + Delta, which re-checks
+a `DELETE` against an unrelated concurrent append and lets it through. The commit API that duckrun
+uses (`create_write_transaction`) takes the add and remove actions and nothing about which rows the
+statement read, so delta-rs cannot tell a conflicting commit from a harmless one. A false refusal
+costs a retry; a missed conflict would lose an update.
 
 ## What's fenced, through `conn.sql`
 
@@ -49,7 +44,7 @@ Every write is one SQL statement, fenced automatically — no handle to manage, 
 
 | Statement | Fenced? |
 |---|---|
-| `MERGE INTO t …`, `DELETE FROM t …`, `UPDATE t …` | **yes** — the target version is captured and the commit validates against it (conflict-checked OCC) |
+| `MERGE INTO t …`, `DELETE FROM t …`, `UPDATE t …` | **yes** — the target version is captured and the commit is pinned to it (any movement fails it) |
 | `INSERT INTO t SELECT … FROM t` (read-modify-append on the **same** table) | **yes** — detected by name and committed compare-and-swap (any movement fails it) |
 | `INSERT INTO t REPLACE WHERE <pred> …` (replaceWhere) | **yes** — single atomic commit, version CAS |
 | `CREATE OR REPLACE TABLE t SORTED BY AUTO AS SELECT * FROM t` (re-cluster) | **yes** — the overwrite is pinned to the version read |
@@ -72,13 +67,13 @@ read-modify-write problem: express it as a single `MERGE` / `REPLACE WHERE` inst
 
 ## vs Spark + Delta
 
-Same OCC model — delta-rs is Delta's commit protocol in Rust — so an append is non-conflicting,
-`DELETE` / `UPDATE` / `MERGE` are conflict-checked, and a full overwrite is last-writer-wins. The
-difference is where the read version comes from:
+Same OCC model, since delta-rs is Delta's commit protocol in Rust: an append of new data is
+non-conflicting and a full overwrite is last-writer-wins. The differences are where the read version
+comes from, and that duckrun's fence is a plain version check rather than a conflict check:
 
 | | Spark + Delta | duckrun |
 |---|---|---|
-| `MERGE` / `DELETE` / `UPDATE` | reads HEAD at execution; OCC checks the commit instant | pinned to the version read, so a read-modify-write is fenced to *that* version |
+| `MERGE` / `DELETE` / `UPDATE` | reads HEAD at execution; OCC checks the commit instant | pinned to the version read; any commit since then fails it |
 | read-modify-append (watermark) | you write a `MERGE` | a self-referential `INSERT … SELECT … FROM t` is auto-fenced (version CAS) |
 | replaceWhere | overwrite option | a single atomic `INSERT … REPLACE WHERE` commit + version CAS |
 | append / overwrite of new data | unfenced | unfenced (identical) |

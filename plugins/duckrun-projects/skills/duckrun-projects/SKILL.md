@@ -1,6 +1,6 @@
 ---
 name: duckrun-projects
-description: How to build, configure, and run dbt projects on the duckrun adapter — dbt models executed in DuckDB and materialized as Delta Lake tables via delta-rs, locally or on S3/GCS/ADLS/OneLake (Microsoft Fabric) — plus the SQL-first duckrun.connect() notebook API over the same tables. Use this skill whenever a data engineer is setting up a duckrun profile, writing models or sources for it, choosing an incremental strategy (merge, insert, append, delete+insert, microbatch), pointing dbt at OneLake/a Fabric Lakehouse, using duckrun.connect() in a notebook, debugging a duckrun run, working out why a model's numbers are wrong (duckrun.dbt_project() — compile a model and inspect it, or one of its CTEs, as a DuckDB relation), or asking "dbt + DuckDB + Delta" questions in general. Consult it BEFORE writing profiles.yml or any incremental model config — several defaults differ from other dbt adapters.
+description: How to build, configure, and run dbt projects on the duckrun adapter — dbt models executed and written by DuckDB and committed as Delta Lake tables by delta-rs, locally or on S3/GCS/ADLS/OneLake (Microsoft Fabric) — plus the SQL-first duckrun.connect() notebook API over the same tables. Use this skill whenever a data engineer is setting up a duckrun profile, writing models or sources for it, choosing an incremental strategy (merge, insert, append, delete+insert, microbatch), pointing dbt at OneLake/a Fabric Lakehouse, using duckrun.connect() in a notebook, debugging a duckrun run, working out why a model's numbers are wrong (duckrun.dbt_project() — compile a model and inspect it, or one of its CTEs, as a DuckDB relation), or asking "dbt + DuckDB + Delta" questions in general. Consult it BEFORE writing profiles.yml or any incremental model config — several defaults differ from other dbt adapters.
 ---
 
 # Building dbt projects with duckrun
@@ -12,8 +12,8 @@ snapshots, Python models — and `table` / `incremental` write real Delta tables
 whole pipeline is pure Python: it runs identically on a laptop, in GitHub Actions, or
 in a Fabric Python notebook.
 
-Mental model for every model you write: the SQL runs in an in-memory DuckDB; the result
-streams to delta-rs which commits it to `<root_path>/<schema>/<model>`; dbt then sees
+Mental model for every model you write: the SQL runs in an in-memory DuckDB, which writes
+the parquet files; delta-rs commits them to `<root_path>/<schema>/<model>`; dbt then sees
 that table through a `delta_scan` view, which is how `{{ this }}`, `ref()` and
 `is_incremental()` resolve — including across separate dbt processes. The Delta tables
 are the ONLY state; there is no database file to manage.
@@ -286,7 +286,7 @@ declared equality it will not prune on that column, because that would no longer
 result-neutral. High-cardinality key columns get the batch's min/max instead
 (`"id" >= lo AND "id" <= hi`), automatically. Measured on a 20M-row / 12-partition table
 inserting a 200k batch: **0.9s and +84 MB RSS, versus 6.7s and +8.4 GB** for the
-equivalent delta-rs merge — the memory column is why merges get OOM-killed at scale.
+same batch as a full MERGE (measured before 0.6.0) — a merge joins against the whole target, which is why merges get OOM-killed at scale.
 One inherited caveat: the append leaves a small file per partition, so the shared
 post-write compaction may still rewrite files once the table's byte debt trips its gate
 (no different from plain `append`).
@@ -324,8 +324,8 @@ select * from read_csv(getvariable('new_files'))
 **Concurrency expectations to set with the user:** merge/insert are safe — a
 conflicting concurrent write makes the run fail loudly (never silently wrong), and both
 are strict: ANY concurrent write to the same table aborts them, even to unrelated rows
-(delta-rs's own OCC for `merge`, a compare-and-swap on the version for `insert`, whose
-anti-join would otherwise go stale). So overlapping schedules or external writers on such
+(both commit with a compare-and-swap on the version read; for `insert` that is what keeps
+its anti-join from going stale). So overlapping schedules or external writers on such
 a table mean retries, not corruption — design schedules accordingly. `append` is fenced
 only when the model reads `{{ this }}`; a blind append of genuinely new data has no guard,
 by design. `delete+insert` commits as a fenced full-table overwrite (same
@@ -369,8 +369,8 @@ the implicit defaults — use the portable `{'by': 'source', …}` entry inside
 `when_not_matched` to get both.
 
 duckrun validates merge config up front and **refuses** what it cannot honor —
-`merge_on_using_columns` and a clause `action: error` (delta-rs has no equivalent for
-either) — rather than silently running something else. (`merge_returning_columns` is
+`merge_on_using_columns` and a clause `action: error` (neither is implemented)
+— rather than silently running something else. (`merge_returning_columns` is
 ignored: duckrun never surfaces a returned relation, so it changes no table state.) If a
 run fails with "duckrun cannot honor these merge configs", that is deliberate — rewrite
 the model with the supported controls above, don't look for a bypass.
@@ -518,7 +518,7 @@ Things to know before you rely on it:
   `p.last_compile.incremental` is `True`/`False`, or `None` when the model does not
   branch. Reading the incremental branch as if it were the table's contents is the
   classic way to lose an hour here.
-- **Read-only is structural** — the session's cursor has no route to delta_rs at all, so
+- **Read-only is structural** — the session's cursor has no route to the Delta writer at all, so
   a write cannot reach the lakehouse. `CREATE TEMP TABLE` / `CREATE VIEW` scratch stays
   allowed (session-local, never written out). Caveat worth stating plainly: this covers
   what the SESSION executes. Compiling is a real `dbt compile` on dbt's own connection,
@@ -573,7 +573,7 @@ conn.sql("SELECT * FROM orders_copy").show()
 
 - `conn.sql(...)` returns DuckDB's native relation (`.df()`, `.arrow()`, `.show()`, …).
   Raw DML — `CREATE TABLE AS`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
-  `ALTER TABLE ADD COLUMN`, `DROP TABLE` — is routed to delta-rs, so it lands on the
+  `ALTER TABLE ADD COLUMN`, `DROP TABLE` — is written by DuckDB and committed by delta-rs, so it lands on the
   Delta table identically on a local path and on OneLake. The invariant: **every
   `CREATE TABLE` is Delta-backed; only `CREATE TEMP TABLE` and `CREATE VIEW` stay
   native DuckDB** (ephemeral, session-local scratch).
