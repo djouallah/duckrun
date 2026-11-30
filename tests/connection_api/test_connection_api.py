@@ -80,6 +80,17 @@ class TestSession:
     def test_refresh(self, conn):
         assert conn.refresh() is conn
 
+    def test_refresh_catalog(self, conn, tmp_path):
+        # refresh(catalog=name) re-discovers just that attached catalog: a table written into it
+        # from another session becomes readable.
+        other = duckrun.connect(str(tmp_path / "wh3"), schema="dbo", read_only=False)
+        other.sql("CREATE OR REPLACE TABLE t1 AS select 0 as a")
+        conn.attach(str(tmp_path / "wh3"), name="c2")
+        other.sql("CREATE OR REPLACE TABLE t2 AS select 1 as a, 'x' as b")
+        other.close()
+        assert conn.refresh(catalog="c2") is conn
+        assert conn.sql("select a, b from c2.dbo.t2").fetchall() == [(1, "x")]
+
     def test_connection(self, conn):
         assert conn._connection.execute("select 1").fetchall()[0][0] == 1
 
@@ -135,6 +146,13 @@ class TestSession:
         assert (base / "sub" / "b.parquet").read_bytes() == b"world"
         assert (base / "d.csv.gz").read_bytes() == gz  # byte-verbatim, not double-compressed
         assert not (base / "skip.txt").exists()  # filtered out
+        # overwrite=False (default) skips a file already uploaded; overwrite=True replaces it
+        (src / "a.csv").write_bytes(b"HELLO2")
+        conn.copy(str(src), "uploaded", file_extensions=[".csv"])
+        assert (base / "a.csv").read_bytes() == b"hello"
+        conn.copy(str(src), "uploaded", file_extensions=[".csv"], overwrite=True)
+        assert (base / "a.csv").read_bytes() == b"HELLO2"
+        assert (base / "sub" / "b.parquet").read_bytes() == b"world"   # outside the filter: untouched
 
     def test_copy_git_only(self, conn, tmp_path):
         # git_only=True ships exactly git's index: ignored and untracked files stay home, a tracked
@@ -220,6 +238,18 @@ class TestSession:
         (dst / "x.bin").write_bytes(b"changed")
         conn.download("remote", str(dst))  # skips existing
         assert (dst / "x.bin").read_bytes() == b"changed"
+        conn.download("remote", str(dst), overwrite=True)  # re-copies over the local change
+        assert (dst / "x.bin").read_bytes() == b"payload"
+        # the extension filter is honoured on the way down, including in sub-folders
+        (remote / "sub").mkdir()
+        (remote / "keep.csv").write_bytes(b"c")
+        (remote / "sub" / "deep.csv").write_bytes(b"d")
+        (remote / "drop.log").write_bytes(b"no")
+        dst2 = tmp_path / "dl2"
+        conn.download("remote", str(dst2), file_extensions=[".csv"])
+        assert (dst2 / "keep.csv").read_bytes() == b"c"
+        assert (dst2 / "sub" / "deep.csv").read_bytes() == b"d"
+        assert not (dst2 / "drop.log").exists() and not (dst2 / "x.bin").exists()
 
     def test_progress_prints_survive_cp1252_console(self):
         """Issue #15: on a stock Windows console (cp1252) the emoji progress prints raised
