@@ -540,6 +540,7 @@ _DVM_DV_FILES = {"part-00000-0fda156f-87ab-47e2-93fe-72ef222bde2d-c000.snappy.pa
                  "part-00000-e42e1226-80fd-4f1a-9f9a-bbfcdbd19af5-c000.snappy.parquet"}
 _DVM_PLAIN_FILE = "part-00000-8f514da9-c72c-4b3f-856a-20c24463d153-c000.snappy.parquet"
 _DVM_COLS = ["region", "sale_date", "channel", "qty", "amount"]
+_DVM_CSV = ", ".join(_DVM_COLS)
 
 
 def _dvm_live():
@@ -592,7 +593,7 @@ def test_rewrite_of_a_multi_file_deletion_vector_table(c, stmt, want):
     c.sql(stmt.format(t="dvm"))
     path = _p(c, "dvm")
     expected = _sorted(want(_dvm_live()))
-    assert _both(c, "dvm", _DVM_COLS) == expected
+    assert _duck(c, "dvm", _DVM_CSV) == expected         # deltalake's pyarrow reader refuses DV tables
     assert _sorted(c.sql("select * from dvm").fetchall()) == expected
     removed = _removes(path)
     for f in _DVM_DV_FILES:
@@ -612,7 +613,7 @@ def test_rewrite_of_the_file_without_a_vector_leaves_the_vector_files_alone(c):
     live = {os.path.basename(p) for p in deltalake.DeltaTable(_p(c, "dvm")).file_uris()}
     assert _DVM_DV_FILES <= live and _DVM_PLAIN_FILE not in live
     want = [(x[0], x[1], x[2], 0, x[4]) if x[0] == "west" else x for x in _dvm_live()]
-    assert _both(c, "dvm", _DVM_COLS) == _sorted(want)
+    assert _duck(c, "dvm", _DVM_CSV) == _sorted(want)
 
 
 def test_append_only_table_takes_inserts_and_refuses_everything_that_removes(c):
