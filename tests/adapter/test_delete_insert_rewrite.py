@@ -189,7 +189,7 @@ def test_insert_reordered_select_keeps_values_per_column(cur, tmp_path):
 
 def test_insert_is_idempotent_and_writes_no_commit(cur, tmp_path):
     """A re-run of an already-loaded batch inserts nothing AND does not move the Delta version —
-    where a delta_rs merge would commit a no-op version."""
+    (a batch that adds nothing writes no commit)."""
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1", "2"], "a": ["x", "y"]}))
     cur.execute("create or replace temp view batch as select * from (values ('2','Y'),('3','z')) v(id, a)")
@@ -215,7 +215,7 @@ def test_insert_empty_batch_is_noop(cur, tmp_path):
 
 
 def test_insert_duplicate_source_keys_raise(cur, tmp_path):
-    """The keyed-merge cardinality rule, shared with every delta_rs merge path."""
+    """The keyed-merge cardinality rule, shared with every merge path."""
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1"], "a": ["x"]}))
     cur.execute("create or replace temp view batch as select * from (values ('2','p'),('2','q')) v(id, a)")
@@ -430,10 +430,9 @@ def test_insert_strategy_routes_to_the_duckdb_append(tmp_path, monkeypatch, cfg_
 
 def test_insert_strategy_forwards_the_merge_overrides(tmp_path, monkeypatch):
     """incremental_strategy='insert' forwards merge_max_spill_size / merge_max_temp_directory_size /
-    merge_streamed_exec to engine.merge_delta. streamed_exec matters most: it is the documented way
-    back to a real delta_rs merge for this spelling (the engine diverts to the anti-join only when
-    it is False), and it used to be silently dropped on this path; the spill caps bound the pool if
-    the engine falls through to delta_rs (AntiJoinUnsupported)."""
+    merge_streamed_exec to engine.merge_delta, so they behave as on the merge spelling: the spill
+    knobs are no-ops that warn (DuckDB runs every MERGE since 0.6.0), and streamed_exec skips the
+    source-uniqueness check. They used to be silently dropped on this path."""
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1"], "a": ["x"]}))
     con = duckdb.connect()
@@ -495,8 +494,8 @@ def test_clause_merge_forwards_partition_by_and_sort_by(tmp_path, monkeypatch):
     routed to the anti-join + plain append at the engine seam, and that append needs the model's
     `partition_by` for the exact partition IN probe filter and `sort_by` for the write order. The
     merge path used to drop both (a merge writes into whatever partitioning exists), which made the
-    portable spelling quietly prune worse than `incremental_strategy='insert'`. They are inert on the
-    delta_rs merge branch, which never reads them."""
+    portable spelling quietly prune worse than `incremental_strategy='insert'`. The copy-on-write merge reads
+    `sort_by` for its rewritten files and keeps the existing partitioning."""
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1"], "a": ["x"]}), partition_by=["id"])
     con = duckdb.connect()

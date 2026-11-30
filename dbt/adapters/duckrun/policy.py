@@ -31,9 +31,8 @@ from dbt.adapters.duckrun._log import logger
 # the byte roll lands — at 128 MB the aemo mart measured 4 roll-truncated tails out of 25 groups
 # (one a 1.25M-row runt, the bottom of the healthy 1-16M Direct Lake segment band) vs ~2 at
 # 256 MB. Shipped as 128 in 0.4.64, reverted in 0.4.65: fewer, larger files mean fewer truncated
-# tail segments. Revisit only when delta-rs can align the file roll to a row-group boundary
-# (force full row groups). 256 also keeps the merge-spill gate's disk demand lower (128 doubled
-# the file count and the update-only merge's DataFusion spill).
+# tail segments. Revisit only when DuckDB's COPY can align the file roll to a row-group
+# boundary (force full row groups).
 DEFAULT_TARGET_FILE_SIZE = 256 * 1024 * 1024
 
 # Delta checkpoint cadence, stamped as `delta.checkpointInterval` on every table duckrun creates.

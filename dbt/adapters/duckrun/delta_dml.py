@@ -1,16 +1,16 @@
-"""Route raw SQL DML against duckrun-managed (Delta-backed) relations to delta_rs.
+"""Route raw SQL DML against duckrun-managed (Delta-backed) relations to the Delta engine.
 
 duckrun intercepts writes at the dbt *materialization* layer (a model/seed/snapshot goes through
-the materialization macros -> store_relation -> delta_rs). But a duckrun relation is surfaced as a
+the materialization macros -> store_relation -> engine). But a duckrun relation is surfaced as a
 read-only ``delta_scan`` view, so *raw* DML sent straight to the connection — ``delete from``,
 ``update``, ``insert into ... select``, ``alter table ... add column``, ``create table ... as
 select`` — lands on a view and fails ("Can only delete from base table"), or would create a native
 DuckDB table that bypasses Delta entirely.
 
 This module intercepts those statements (at the cursor, see environment.DuckrunCursorWrapper) and
-applies them to the Delta table **via delta_rs only**, then refreshes the ``delta_scan`` view — so
-nothing relies on a native, mutable DuckDB table, and every op works on local AND abfss/OneLake
-stores (delta_rs carries ``storage_options``). ``create table ... as`` writes a new Delta table;
+applies them to the Delta table **only** (DuckDB writes the parquet, delta_rs commits), then
+refreshes the ``delta_scan`` view — so nothing relies on a native, mutable DuckDB table, and every
+op works on local AND abfss/OneLake stores (``storage_options`` carries the credentials). ``create table ... as`` writes a new Delta table;
 the mutate forms (delete/update/insert/alter) apply only when a Delta table already exists at the
 target (otherwise the statement passes through — e.g. the test's native ``fact``/``seed``).
 
@@ -25,7 +25,7 @@ mutate guard only applies it when a Delta table already exists at the target —
 table has none, so it falls through untouched. duckrun's own materializations emit ``create ...
 view`` (not ``table``), so they pass through too.
 
-Supported / unsupported (what reaches delta_rs):
+Supported / unsupported (what reaches the Delta table):
 
     create [or replace] table x [if not exists] as <query>   Delta CTAS (query: select/with/(…)); a
                                                               plain create errors if x is live, `or
@@ -41,21 +41,22 @@ Supported / unsupported (what reaches delta_rs):
     insert into x [(cols)] select …                          Delta append (projected onto target schema)
     insert into x [(cols)] values …                          Delta append (projected onto target schema)
     [with …] insert into x select …                          Delta append (CTE re-attached to the body)
-    delete from x [where …]                                  delta_rs delete
-    update x set … [where …]                                 delta_rs update
-    alter table x add column …                               Delta overwrite (widen schema)
+    delete from x [where …]                                  copy-on-write delete (engine.cow_rewrite)
+    update x set … [where …]                                 copy-on-write update (engine.cow_rewrite)
+    alter table x add column …                               metadata-only commit (alter.add_columns)
     drop table x                                             deletes the table folder (OneLake keeps
                                                              it 7 days as soft-deleted files)
     truncate [table] x                                       delete every row (no file written)
     alter table x set tblproperties ('k' = 'v', …)           delta_rs set_table_properties
-    optimize x [zorder by (cols)]                            delta_rs compact / z-order
+    optimize x                                               DuckDB compaction (engine.compact);
+                                                             ZORDER BY is refused
     vacuum x [retain <n> hours]                              compact, then vacuum (RETAIN overrides
                                                              the 7-day retention)
     create table x (<col defs>) [partitioned by (cols)]      empty table; a GENERATED ALWAYS AS
         [with|tblproperties ('k' = 'v', …)]                  column is recorded as a Delta generated
                                                              column, computed on INSERT
-    merge into x [a] using s [b] on a.k = b.k when …         delta_rs MERGE (engine.merge_delta_clauses)
-                                                             — the FULL delta-rs TableMerger surface:
+    merge into x [a] using s [b] on a.k = b.k when …         copy-on-write MERGE in DuckDB
+                                                             (engine.merge_delta_clauses):
                                                              WHEN MATCHED [AND p] THEN UPDATE SET * /
                                                              SET col=<expr> / DELETE; WHEN NOT MATCHED
                                                              [AND p] THEN INSERT * / INSERT (cols)
@@ -66,7 +67,7 @@ Supported / unsupported (what reaches delta_rs):
                                                              (multi-key/range/non-equi). ON/WHEN may
                                                              use your own aliases or the table/relation
                                                              names (normalized to the target/source
-                                                             aliases delta_rs uses).
+                                                             aliases the engine uses).
     update … from / delete … using / multi-stmt              NOT handled here — the connection API
                                                              (session.sql) rejects them with a clear
                                                              error; the dbt path never emits them.
@@ -279,7 +280,7 @@ _INSERT_VALUES = re.compile(
 # VALUES/SELECT keyword is the first one at depth 0.
 _VALUES_KW = re.compile(r"\bvalues\b", re.I)
 _SELECT_KW = re.compile(r"\bselect\b", re.I)
-# `insert into <t> replace where <pred> <select|values|with …>` — delta_rs replaceWhere: atomically
+# `insert into <t> replace where <pred> <select|values|with …>` — replaceWhere: atomically
 # overwrite ONLY the rows matching <pred> with the body, as one fenced commit (the Spark/Delta
 # `INSERT INTO … REPLACE WHERE`). Capture the target and the whole tail; _insert_replace_where splits
 # <pred> from the body at the first TOP-LEVEL query keyword, so a keyword inside a string literal or a
@@ -289,7 +290,7 @@ _INSERT_REPLACE = re.compile(
     r"replace\s+where\b(?P<rest>.+)", re.I | re.S,
 )
 _REPLACE_BODY_KW = re.compile(r"\b(?:select|values|with)\b", re.I)
-# `insert with schema evolution into <t> <select|values>` (Spark/Delta spelling) — append with delta_rs
+# `insert with schema evolution into <t> <select|values>` (Spark/Delta spelling) — append with
 # schema_mode='merge', so columns the source has and the table lacks are ADDED (existing rows → NULL),
 # instead of the plain append's project-to-target (which drops unknown columns).
 _INSERT_SCHEMA_EVOLUTION = re.compile(
@@ -300,10 +301,8 @@ _INSERT_SCHEMA_EVOLUTION = re.compile(
 _DELETE = re.compile(
     r"\s*delete\s+from\s+(?P<rel>.+?)(?:\s+where\s+(?P<where>.+))?\s*;?\s*", re.I | re.S
 )
-# A predicate that references ANOTHER table via subquery (`… in (select … from other)`). delta_rs's
-# delete()/update() predicate engine (datafusion) raises a Rust `not implemented` panic on these
-# (delta_datafusion/expr.rs), so duckrun can't hand them to dt.delete(); see _delete for the DuckDB-
-# evaluated filtered-overwrite fallback. Plain column-vs-constant/expr predicates don't match.
+# A predicate that references ANOTHER table via subquery (`… in (select … from other)`). Unused:
+# DELETE/UPDATE are copy-on-write in DuckDB now, which evaluates subqueries (see _delete).
 _PREDICATE_SUBQUERY = re.compile(r"\(\s*select\b", re.I)
 # Capture only the relation and the whole post-SET body; the SET/WHERE boundary is located
 # structurally in _update via _find_top_level (_TOP_WHERE), NOT by regex — a string literal in the
@@ -316,25 +315,25 @@ _UPDATE = re.compile(
 _TOP_WHERE = re.compile(r"\bwhere\b", re.I)
 _TOP_FROM = re.compile(r"\bfrom\b", re.I)
 
-# DML forms that genuinely can't be expressed through delta_rs. Rejected up front with a form-specific
+# DML forms duckrun does not support. Rejected up front with a form-specific
 # pointer (the connection API checks the whole statement in session._unsupported_dml; the dbt cursor
 # path has no such gate, so _update re-checks its own body) rather than letting DuckDB raise a cryptic
 # error on the read-only delta_scan view — or, for UPDATE … FROM, silently mangling the SET clause
 # (`SET x = u.x FROM u` would split into the assignment `x = "u.x from u"`).
 UPDATE_FROM_MSG = (
-    "UPDATE … FROM can't run via delta_rs. Rewrite the SET values as correlated subqueries, or "
+    "UPDATE … FROM is not supported. Rewrite the SET values as correlated subqueries, or "
     "express the join as MERGE INTO … USING …."
 )
 DELETE_USING_MSG = (
-    "DELETE … USING can't run via delta_rs. Rewrite the predicate as a correlated subquery "
+    "DELETE … USING is not supported. Rewrite the predicate as a correlated subquery "
     "(DELETE … WHERE … IN (SELECT …)), or express the join as MERGE INTO … USING …."
 )
 _ALTER_ADD = re.compile(
     r"\s*alter\s+table\s+(?P<rel>.+?)\s+add\s+column\s+(?P<col>\S+)\s+(?P<def>.+?)\s*;?\s*",
     re.I | re.S,
 )
-# `alter table <t> drop column [if exists] <c>` and `… rename column <old> to <new>`. delta_rs has no
-# in-place column drop/rename, so both are done as a fenced overwrite rewrite (DuckDB SELECT * EXCLUDE
+# `alter table <t> drop column [if exists] <c>` and `… rename column <old> to <new>`. Delta has no
+# in-place column drop/rename here, so both are done as a fenced overwrite rewrite (DuckDB SELECT * EXCLUDE
 # / SELECT * RENAME) under overwrite_schema — same mechanism as ADD COLUMN.
 _ALTER_DROP = re.compile(
     r"\s*alter\s+table\s+(?P<rel>.+?)\s+drop\s+column\s+(?:if\s+exists\s+)?(?P<col>[^\s;]+)\s*;?\s*",
@@ -365,7 +364,8 @@ _TRUNCATE = re.compile(
     r"\s*truncate\s+(?:table\s+)?"
     r"(?P<rel>(?:\"[^\"]+\"|\w+)(?:\.(?:\"[^\"]+\"|\w+))*)\s*;?\s*", re.I | re.S
 )
-# `optimize <t> [zorder by (cols)]` — the Delta verb: delta_rs optimize.compact / optimize.z_order.
+# `optimize <t> [zorder by (cols)]` — the Delta verb: DuckDB compaction (engine.compact); ZORDER BY
+# is parsed only to refuse it with a pointer to SORTED BY (see _optimize).
 _OPTIMIZE = re.compile(
     r"\s*optimize\s+(?P<rel>(?:\"[^\"]+\"|\w+)(?:\.(?:\"[^\"]+\"|\w+))*)"
     r"(?:\s+zorder\s+by\s*\((?P<cols>[^()]+)\))?\s*;?\s*", re.I | re.S
@@ -398,7 +398,7 @@ _M_ON = re.compile(r"\bon\b", re.I)
 _M_WHEN = re.compile(r"\bwhen\b", re.I)
 # A JOIN keyword at the top level of the USING source. A bare `USING a JOIN b ON …` puts the JOIN's
 # own `on` at paren-depth 0, so the USING/ON splitter grabs it instead of the merge's `on` and the
-# join predicate leaks into the merge condition. delta_rs's source is a single relation, so this is
+# join predicate leaks into the merge condition. The merge source is a single relation, so this is
 # unsupported — detected here to raise the real fix (wrap the join) rather than a misleading alias
 # complaint. A join nested inside a parenthesized subquery is NOT top-level, so it's unaffected.
 _M_JOIN = re.compile(r"\bjoin\b", re.I)
@@ -421,11 +421,11 @@ _M_INSERT_COLS = re.compile(
     r"\s*insert\s*\((?P<cols>[^)]*)\)\s*values\s*\((?P<vals>.+)\)\s*", re.I | re.S
 )
 # Columnless `insert values (<expr>, …)` — DuckDB (and Spark/Snowflake) let a MERGE INSERT omit the
-# column list and bind the values positionally to the target's columns in declared order. delta_rs needs
-# an explicit {col: expr} map, so the target schema fills in the names (see _parse_insert_values_positional).
+# column list and bind the values positionally to the target's columns in declared order. The clause specs
+# need an explicit {col: expr} map, so the target schema fills in the names (see _parse_insert_values_positional).
 _M_INSERT_VALUES_ONLY = re.compile(r"\s*insert\s+values\s*\((?P<vals>.+)\)\s*", re.I | re.S)
-# `THEN DO NOTHING` — a valid no-op MERGE action (DuckDB/Spark). delta_rs has no skip action, so it is
-# folded away in engine.resolve_do_nothing rather than handed to the TableMerger.
+# `THEN DO NOTHING` — a valid no-op MERGE action (DuckDB/Spark). The clause specs have no skip action,
+# so it is folded away in engine.resolve_do_nothing.
 _M_DO_NOTHING = re.compile(r"\s*do\s+nothing\s*", re.I)
 # A VALUES tuple the self-typing probe in _insert_values can't handle on a throwaway connection, so
 # the list must instead be replayed through a real INSERT on the live cursor (the typed-temp path):
@@ -665,10 +665,10 @@ _C_VACUUM = re.compile(r"\s*vacuum\s+(?:analyze\s+)?(?:\"|\w)", re.I)  # vacuum 
 def classify(sql: str) -> str:
     """Route ONE statement by form:
 
-      * ``'delta'``       — a DML form applied via delta_rs when the target is a Delta table
+      * ``'delta'``       — a DML form applied to the Delta table when the target is one
                             (CREATE [OR REPLACE] TABLE … , INSERT / UPDATE / DELETE / MERGE /
                             ALTER TABLE / DROP TABLE).
-      * ``'reject'``      — a single-statement form delta_rs's predicate engine can't express
+      * ``'reject'``      — a single-statement form duckrun does not support
                             (``UPDATE … FROM`` / ``DELETE … USING``).
       * ``'passthrough'`` — native DuckDB: reads, ``CREATE TEMP/TEMPORARY`` / ``CREATE VIEW``
                             scratch, ``SHOW`` / ``DESCRIBE`` / ``SET`` / ``PRAGMA``, ….
@@ -679,7 +679,7 @@ def classify(sql: str) -> str:
     classifier and the code that runs the statement can't drift on the hard parsing cases."""
     body = _strip_comments(_strip_leading(sql))
     low = body.lower()
-    # forms delta_rs can't express — a top-level FROM/USING (not one buried in a string or subquery)
+    # unsupported forms — a top-level FROM/USING (not one buried in a string or subquery)
     if low.startswith("update") and _find_top_level(body, _C_FROM) != -1:
         return "reject"
     if low.startswith("delete") and _find_top_level(body, _C_USING) != -1:
@@ -689,7 +689,7 @@ def classify(sql: str) -> str:
         return "passthrough"
     if _C_CREATE_TABLE.match(inner):            # CREATE [OR REPLACE] TABLE … → Delta-backed
         return "delta"
-    if _C_DELTA_HEAD.match(inner):             # insert/update/delete/merge/alter/drop → delta_rs
+    if _C_DELTA_HEAD.match(inner):             # insert/update/delete/merge/alter/drop → Delta
         return "delta"
     if _C_VACUUM.match(inner):                  # vacuum <table> → delta maintenance (compact + vacuum)
         return "delta"
@@ -975,10 +975,9 @@ def _strip_qualifiers(s: str, names) -> str:
     from the column references in ``s``, leaving string literals and quoted identifiers untouched.
 
     A user may qualify a column with the target's own name — ``UPDATE t SET c = t.c WHERE t.k > 0`` /
-    ``DELETE FROM t WHERE t.k > 0`` — which DuckDB tolerates, but delta_rs's UPDATE/DELETE expression
-    context binds bare column names only (``t`` is not a relation there → "Referenced table not
-    found"). Only applied on the delta_rs fast path, which by construction carries NO subquery, so
-    every qualified reference IS the target and stripping is unambiguous."""
+    ``DELETE FROM t WHERE t.k > 0`` — which DuckDB tolerates, but delta_rs's old UPDATE/DELETE expression
+    context bound bare column names only. Unused since DELETE/UPDATE went copy-on-write (the scan
+    is aliased to the target's name, so the qualifier resolves)."""
     keep = {n.lower() for n in names if n}
     out, i, n, quote = [], 0, len(s), None
     while i < n:
@@ -1156,8 +1155,8 @@ def _qualifiers(s: str) -> List[str]:
 def validate_merge_condition(condition: str) -> None:
     """Raise if the merge ``ON`` condition references a qualifier other than the canonical
     ``target``/``source`` (user aliases are already rewritten to those by the caller). Does NOT
-    require a ``target.k = source.k`` key equality — any boolean predicate delta-rs accepts
-    (multi-key, range, non-equi) is allowed, matching the full delta-rs MERGE surface. The SQL
+    require a ``target.k = source.k`` key equality — any boolean predicate
+    (multi-key, range, non-equi) is allowed. The SQL
     MERGE handler is the one caller, so this is the ONE boundary."""
     for qual in _qualifiers(condition):
         if qual.lower() not in ("target", "source"):
@@ -1169,12 +1168,11 @@ def validate_merge_condition(condition: str) -> None:
 
 
 # ── Constant-folding of MERGE expressions ──────────────────────────────────────────────────────────
-# delta_rs evaluates a MERGE's ON/WHEN predicates and UPDATE/INSERT value expressions in datafusion,
-# which lacks DuckDB's function library (version(), current_schema(), epoch(), pi(), …) and can't plan a
-# subquery. But any subexpression that references NEITHER `target` NOR `source` is constant with respect
-# to the merge, so we evaluate it in DuckDB up front and splice the resulting typed literal into the
-# string handed to delta_rs. Column-bearing parts (target.x / source.y) stay for datafusion, which
-# supports them. A subexpression we can't evaluate or serialize is left untouched (no worse than before).
+# Any subexpression of a MERGE ON/WHEN predicate or UPDATE/INSERT value that references NEITHER `target`
+# NOR `source` is constant with respect to the merge, so it is evaluated in DuckDB up front and the typed
+# literal spliced in. Built for delta_rs's datafusion merge (no DuckDB function library, no subqueries);
+# DuckDB runs every MERGE since 0.6.0, so it is now result-neutral. A subexpression we can't evaluate or
+# serialize is left untouched.
 _IDENT_CALL = re.compile(r"[A-Za-z_]\w*\s*\(")
 _MERGE_REL_REF = re.compile(r'(?i)(?<![\w."])(?:target|source)\s*\.')
 
@@ -1202,7 +1200,7 @@ def _match_paren(s: str, i: int) -> int:
 
 
 def _sql_literal(val, duck_type: str) -> Optional[str]:
-    """A datafusion-parseable literal for a DuckDB scalar ``val`` of type ``duck_type`` — or None when
+    """A SQL literal for a DuckDB scalar ``val`` of type ``duck_type`` — or None when
     the type isn't one we can safely serialize (decimal/list/struct/blob/…), so folding is skipped."""
     import datetime
     if isinstance(val, bool):
@@ -1226,9 +1224,9 @@ def _sql_literal(val, duck_type: str) -> Optional[str]:
 
 
 def _try_literal(expr: str, cur) -> Optional[str]:
-    """Evaluate a merge-constant ``expr`` in DuckDB and return a datafusion literal, or None if it can't
+    """Evaluate a merge-constant ``expr`` in DuckDB and return a SQL literal, or None if it can't
     be evaluated (references something unavailable, or isn't a lone scalar) or serialized — folding is
-    then skipped and the original text left for delta_rs (no worse than before)."""
+    then skipped and the original text left in place."""
     try:
         rel = cur.sql(f"SELECT ({expr}) AS v")
         val = rel.fetchall()[0][0]
@@ -1240,8 +1238,7 @@ def _try_literal(expr: str, cur) -> Optional[str]:
 
 def _fold_const(expr: Optional[str], cur) -> Optional[str]:
     """Replace every maximal ``target``/``source``-free subexpression of a MERGE value/predicate with its
-    DuckDB-evaluated literal, so DuckDB functions and non-correlated subqueries resolve before delta_rs
-    (datafusion) sees the string. Correlated / column-bearing parts are left for datafusion."""
+    DuckDB-evaluated literal. Correlated / column-bearing parts are left as written."""
     if expr is None or cur is None:
         return expr
     if not _refs_merge_rel(expr):                       # whole expression is constant
@@ -1275,7 +1272,7 @@ def _fold_const(expr: Optional[str], cur) -> Optional[str]:
 
 def _fold_pred(pred: Optional[str], cur) -> Optional[str]:
     """Fold a MERGE predicate. When the whole predicate is constant it is evaluated AS BOOLEAN so a
-    DuckDB truthy literal (``WHEN MATCHED AND 0``) becomes a real boolean datafusion accepts; otherwise
+    DuckDB truthy literal (``WHEN MATCHED AND 0``) becomes a real boolean; otherwise
     fall back to per-subexpression folding."""
     if pred is None or cur is None:
         return pred
@@ -1287,16 +1284,16 @@ def _fold_pred(pred: Optional[str], cur) -> Optional[str]:
 
 
 def _reject_unplannable_merge_value(exprs_text: str, ctx: str) -> None:
-    """Fail loud on a MERGE value expression delta_rs/datafusion can't plan AFTER constant-folding. A
-    scalar SUBQUERY that survives folding is CORRELATED (references target/source) — a hard Rust `not
-    implemented` PANIC (delta_datafusion/expr.rs) that kills the process, not a catchable error; DEFAULT
-    isn't an expression delta_rs accepts either. Reject both here — string literals blanked first so
-    `'select …'` / `'default'` in a value can't false-trip — so the statement is a clean ValueError
-    instead of a crash. (Precompute the value into the USING source and reference `source.<col>`.)"""
+    """Fail loud on a MERGE value expression that still holds a subquery or DEFAULT AFTER
+    constant-folding. A scalar SUBQUERY that survives folding is CORRELATED (references
+    target/source); delta_rs's datafusion merge panicked on it, and the rejection was kept when
+    DuckDB took over the MERGE. DEFAULT is not an expression either. String literals are blanked
+    first so `'select …'` / `'default'` in a value can't false-trip. (Precompute the value into the
+    USING source and reference `source.<col>`.)"""
     blanked = _blank_string_literals(exprs_text)
     if _VALUES_HAS_SUBQUERY.search(blanked):
         raise ValueError(
-            f"{ctx}: delta_rs can't plan a subquery inside a MERGE value expression — precompute it "
+            f"{ctx}: a subquery inside a MERGE value expression is not supported — precompute it "
             f"into the USING source and reference source.<col>")
     if _VALUES_HAS_DEFAULT.search(blanked):
         raise ValueError(f"{ctx}: DEFAULT is not supported in a MERGE value expression — give an "
@@ -1304,8 +1301,8 @@ def _reject_unplannable_merge_value(exprs_text: str, ctx: str) -> None:
 
 
 def _fold_value(expr: str, cur, ctx: str) -> str:
-    """Constant-fold one MERGE value expression in DuckDB, then fail loud on what delta_rs still can't
-    plan (a surviving = correlated subquery, or DEFAULT)."""
+    """Constant-fold one MERGE value expression in DuckDB, then fail loud on what is still refused
+    (a surviving = correlated subquery, or DEFAULT)."""
     folded = _fold_const(expr.strip(), cur) if cur is not None else expr.strip()
     _reject_unplannable_merge_value(folded, ctx)
     return folded
@@ -1313,8 +1310,8 @@ def _fold_value(expr: str, cur, ctx: str) -> str:
 
 def _parse_set_exprs(assign: str, cur=None) -> dict:
     """``{col: expr}`` for a ``UPDATE SET col = <expr>, …`` clause. Each expression is constant-folded in
-    DuckDB (so DuckDB functions / non-correlated subqueries resolve) then passed to delta-rs; a plain
-    ``source.col`` copy or a column-bearing expression like ``source.qty + 1`` is left for datafusion."""
+    DuckDB (see _fold_const); a plain ``source.col`` copy or a column-bearing expression like
+    ``source.qty + 1`` is left as written."""
     updates: dict = {}
     for a in _split_top_level_commas(assign):
         col, sep, expr = a.partition("=")
@@ -1329,7 +1326,7 @@ def _parse_set_exprs(assign: str, cur=None) -> dict:
 def _parse_insert_cols(cols_text: str, vals_text: str, cur=None) -> dict:
     """``{col: value_expr}`` for ``INSERT (col, …) VALUES (<expr>, …)`` — columns and values zipped
     positionally (values split at top level so a function call's commas don't break the pairing); each
-    value is constant-folded in DuckDB before delta_rs."""
+    value is constant-folded in DuckDB."""
     cols = [engine.unquote_ident(c) for c in cols_text.split(",") if c.strip()]
     vals = _split_top_level_commas(vals_text)
     if len(cols) != len(vals):
@@ -1345,7 +1342,7 @@ def _parse_insert_values_positional(vals_text: str, target_cols: List[str], cur=
     """``{col: value_expr}`` for a columnless ``INSERT VALUES (<expr>, …)`` — the values are bound
     positionally to the target's columns in declared order (native-INSERT semantics), so the count must
     match exactly. Name the columns (``INSERT (cols) VALUES …``) to insert a subset. Values are
-    constant-folded in DuckDB before delta_rs."""
+    constant-folded in DuckDB."""
     vals = _split_top_level_commas(vals_text)
     if len(vals) != len(target_cols):
         raise ValueError(
@@ -1377,7 +1374,7 @@ def _split_when_clause(clause: str) -> Tuple[str, Optional[str], str]:
     return kind, (pred.strip() if pred else None), action
 
 
-# Canonical delta_rs clause name per parsed WHEN kind.
+# Canonical clause-spec name per parsed WHEN kind.
 _CLAUSE_NAME = {"matched": "matched", "not matched": "not_matched",
                 "not matched by source": "not_matched_by_source"}
 
@@ -1385,17 +1382,16 @@ _CLAUSE_NAME = {"matched": "matched", "not matched": "not_matched",
 def _build_merge_clause(kind: str, pred: Optional[str], action: str,
                         target_cols: Optional[List[str]] = None, cur=None) -> dict:
     """Turn one parsed ``(kind, pred, action)`` WHEN clause into an ``engine.merge_delta_clauses``
-    spec dict. Covers the full delta-rs TableMerger surface; only a malformed/typo action raises —
-    legality of clause *combinations* is left to delta_rs. ``target_cols`` (the target's columns in
-    declared order) resolves a columnless ``INSERT VALUES (…)``; ``cur`` constant-folds the predicate
-    and value expressions in DuckDB before delta_rs."""
+    spec dict. Only a malformed/typo action raises — legality of clause *combinations* is left to
+    the engine. ``target_cols`` (the target's columns in declared order) resolves a columnless
+    ``INSERT VALUES (…)``; ``cur`` constant-folds the predicate and value expressions in DuckDB."""
     pred = _fold_pred(pred, cur)
-    # A subquery that SURVIVES folding is correlated (references target/source) — datafusion panics on
-    # it just like in a value, so reject loud instead of crashing the process.
+    # A subquery that SURVIVES folding is correlated (references target/source) — refused just like
+    # in a value (see _reject_unplannable_merge_value).
     if pred is not None and cur is not None:
         _reject_unplannable_merge_value(pred, "MERGE WHEN predicate")
-    # `THEN DO NOTHING` is a valid no-op action in any clause kind. delta_rs can't express a skip, so
-    # emit a marker engine.resolve_do_nothing folds away before the merge reaches delta_rs.
+    # `THEN DO NOTHING` is a valid no-op action in any clause kind. The clause specs have no skip, so
+    # emit a marker engine.resolve_do_nothing folds away before the merge runs.
     if _M_DO_NOTHING.fullmatch(action):
         return {"clause": _CLAUSE_NAME[kind], "action": "do_nothing", "predicate": pred}
     if kind == "matched":
@@ -1788,7 +1784,7 @@ class _DeltaDML:
         # can't cut the statement in the wrong place.
         body = m.group("body")
         # The dbt cursor path (hooks, run-operation) has no session._unsupported_dml gate, so an
-        # `UPDATE t SET x = u.x FROM u …` reaches here and the SET split below would hand delta_rs
+        # `UPDATE t SET x = u.x FROM u …` reaches here and the SET split below would produce
         # the assignment `x = "u.x from u"`. Reject the form the same way the connection API does.
         if _find_top_level(body, _TOP_FROM) != -1:
             raise ValueError(UPDATE_FROM_MSG)
@@ -1802,9 +1798,8 @@ class _DeltaDML:
         for assign in _split_top_level_commas(set_clause):
             col, _, expr = assign.partition("=")
             updates[engine.unquote_ident(col)] = expr.strip()
-        # Validate SET targets against the real schema BEFORE routing to delta_rs: dt.update() silently
-        # accepts an unknown column, writing a no-op commit that changes nothing (a typo'd column name
-        # would advance the log while doing nothing). Fail loud with no commit, like a bad SELECT column.
+        # Validate SET targets against the real schema BEFORE the rewrite: a typo'd column name must
+        # fail loud with no commit, like a bad SELECT column.
         loc_sql = loc.replace("'", "''")
         target_cols = list(self.cursor.sql(f"select * from delta_scan('{loc_sql}') limit 0").columns)
         by_lower = {c.lower() for c in target_cols}
@@ -1925,12 +1920,11 @@ class _DeltaDML:
         columns come from ``derived`` (positional when ``provided`` is None), any unsupplied target
         column is a typed NULL, and every projected column is cast to the target column's type so the
         written Arrow schema matches the table exactly (what a plain SQL INSERT does, and it stops a
-        literal wider than the column from forcing delta_rs to add a new writer feature on write).
+        literal wider than the column from widening the written type).
 
         Shared by the plain append (INSERT … SELECT/VALUES) and the REPLACE WHERE body so both align
         source shape to the table identically — same positional/by-name rule, same lossy-numeric
-        guard — instead of REPLACE WHERE matching delta_rs by name and rejecting positional columns
-        that INSERT accepts."""
+        guard — so REPLACE WHERE accepts the positional columns INSERT accepts."""
         loc_sql = loc.replace("'", "''")
         template = self.cursor.sql(f"select * from delta_scan('{loc_sql}') limit 0")
         target_cols = list(template.columns)
@@ -1964,7 +1958,7 @@ class _DeltaDML:
         ]
         projected = f"select {', '.join(exprs)} from {inner}"
         # A generated column the INSERT leaves out is computed from its expression over the row,
-        # as Delta writers do (delta_rs then checks the value on write).
+        # as Delta writers do (the write then checks the value in DuckDB, see engine.duckdb_write).
         types = dict(zip(target_cols, target_types))
         computed = [(by_lower[c.lower()], e) for c, e in cow.generation_expressions(self._pinned(loc))
                     if c.lower() in by_lower and by_lower[c.lower()] not in provided_set]
@@ -2060,7 +2054,7 @@ class _DeltaDML:
                            dt=self._pinned(loc), read_version=self._vB(loc))
 
     def _alter_drop(self, m, rel, schema, loc) -> None:
-        """`alter table <t> drop column <c>`: delta_rs has no in-place column drop, so rewrite the
+        """`alter table <t> drop column <c>`: no in-place column drop, so rewrite the
         table WITHOUT the column (DuckDB ``SELECT * EXCLUDE``) under overwrite_schema, fenced to the
         version read — the same mechanism as ADD COLUMN."""
         col = engine.unquote_ident(m.group("col"))
@@ -2076,7 +2070,7 @@ class _DeltaDML:
 
     def _insert_schema_evolution(self, m, rel, schema, loc) -> None:
         """`insert with schema evolution into <t> <select|values>` (Spark/Delta spelling): append with
-        delta_rs ``schema_mode='merge'`` — columns the source has that the table lacks are ADDED
+        ``schema_mode='merge'`` — columns the source has that the table lacks are ADDED
         (existing rows get NULL), matched by name, instead of the plain append's project-to-target
         (which silently drops unknown columns). Auto-fenced when the body reads the target."""
         body = m.group("body")
@@ -2085,15 +2079,14 @@ class _DeltaDML:
         engine.write_delta(loc, data, "append", merge_schema=True, read_version=read_version,
                            storage_options=self.so, cur=self.cursor)
 
-    # -- merge into <target> using <source> on <cond> when … : full delta_rs MERGE ---------------
+    # -- merge into <target> using <source> on <cond> when … : copy-on-write MERGE ----------------
     def _merge(self, m, rel, schema, loc) -> None:
-        """Dispatch a raw SQL MERGE to ``engine.merge_delta_clauses`` — the full delta-rs TableMerger
-        surface, with the same engine core and snapshot pin as the dbt merge strategies. Any
+        """Dispatch a raw SQL MERGE to ``engine.merge_delta_clauses``, with the same engine core and snapshot pin as the dbt merge strategies. Any
         number of ``WHEN MATCHED`` / ``WHEN NOT MATCHED`` / ``WHEN NOT MATCHED BY
         SOURCE`` clauses are parsed in order; the ON condition may be any boolean predicate. The ON
         and WHEN clauses may use the user's own aliases (``MERGE INTO t a USING s b ON a.k = b.k``)
         or the table/relation names; these are normalized to the literal ``target``/``source``
-        aliases delta_rs uses, and the ON predicate is then handed to delta_rs verbatim."""
+        aliases the engine uses, and the ON predicate is then handed to it verbatim."""
         rest = m.group("rest")
         ui = _find_top_level(rest, _M_USING)
         if ui < 0:
@@ -2104,7 +2097,7 @@ class _DeltaDML:
             raise ValueError("MERGE requires an ON <condition> clause")
         source_part = after_using[:oi]
         # A top-level JOIN in the source means the `on` we just split on is the JOIN's, not the merge's
-        # — the merge condition would be garbage. delta_rs merges against a single relation, so wrap the
+        # — the merge condition would be garbage. The merge source is a single relation, so wrap the
         # join in a subquery. Naming this here beats the downstream "unknown qualifier" alias error.
         if _find_top_level(source_part, _M_JOIN) != -1:
             raise ValueError(
@@ -2115,7 +2108,7 @@ class _DeltaDML:
         # Normalize whatever aliases the user wrote to the canonical target/source the engine uses.
         # The target may be referenced by its alias (`MERGE INTO t a …`) or its table name; the
         # source by its alias or, for a bare relation, its name. Literal target/source always work
-        # (backward compatible). delta_rs renames the relations to target/source itself, so this only
+        # (backward compatible). The engine binds the relations as target/source itself, so this only
         # has to fix the ON/WHEN qualifiers — source_part is evaluated verbatim and left alone.
         talias = _lead_alias(rest[:ui])
         src_primary, salias = _source_primary_and_alias(source_part)
@@ -2133,13 +2126,12 @@ class _DeltaDML:
             raise ValueError("MERGE requires an ON <condition> clause")
         validate_merge_condition(cond)
         # Constant-fold DuckDB-only functions in the ON condition too (the join equalities reference
-        # target/source and are left intact for delta_rs).
+        # target/source and are left intact).
         cond = _fold_const(cond, self.cursor)
         clause_strs = [cond_clauses[a:b] for a, b in zip(whens, whens[1:] + [len(cond_clauses)])]
-        # One clause spec per WHEN, in source order — delta_rs evaluates them top-to-bottom and
-        # enforces its own legality rules (e.g. multiple unconditional matched clauses), so we don't
-        # second-guess combinations here: whatever delta_rs accepts, we accept. target_cols (declared
-        # order) resolves a columnless `INSERT VALUES (…)` to explicit {col: expr} for delta_rs.
+        # One clause spec per WHEN, in source order — evaluated top-to-bottom, with combination
+        # legality left to the engine, so we don't second-guess combinations here. target_cols
+        # (declared order) resolves a columnless `INSERT VALUES (…)` to explicit {col: expr}.
         loc_sql = loc.replace("'", "''")
         target_cols = list(self.cursor.sql(f"select * from delta_scan('{loc_sql}') limit 0").columns)
         clauses = [_build_merge_clause(*_split_when_clause(c), target_cols=target_cols,
@@ -2149,12 +2141,11 @@ class _DeltaDML:
         # all-DO-NOTHING merge) for every surface — see engine.resolve_do_nothing.
 
         # Evaluate the whole USING operand (including any alias) so a bare name, an aliased name, and
-        # a subquery with a column-renaming alias (`(values …) t(id, name)`) all work — delta_rs
-        # renames the relation to `source` regardless of the SQL alias.
+        # a subquery with a column-renaming alias (`(values …) t(id, name)`) all work — the engine
+        # binds the relation as `source` regardless of the SQL alias.
         source = self.cursor.sql(f"select * from {source_part.strip()}")
-        # A WHEN NOT MATCHED BY SOURCE merge (full-sync) anti-joins the WHOLE target, so collecting the
-        # source whole to compute target-pruning stats builds a non-spillable hash → OOM on a large
-        # source. Stream it instead (streamed_exec=True; the dbt spelling is merge_streamed_exec).
+        # A WHEN NOT MATCHED BY SOURCE merge passes streamed_exec=True, which now only skips the
+        # source-uniqueness check (engine._merge_cardinality_guard); DuckDB runs the MERGE either way.
         by_source = any(c.get("clause") == "not_matched_by_source" for c in clauses)
         engine.merge_delta_clauses(
             loc,
@@ -2188,7 +2179,7 @@ class _DeltaDML:
 
     def _vacuum(self, m) -> bool:
         """`vacuum <table> [retain <n> hours]`: Delta maintenance via DuckDB's native VACUUM verb —
-        compact small files (delta_rs ``optimize.compact``, committed dataChange=false so it's
+        compact small files in DuckDB (``engine.compact``, committed dataChange=false so it's
         concurrency-safe) then vacuum files tombstoned past the retention window: the table's own
         (7 days by default), or ``<n>`` hours when RETAIN is given (below 7 days that breaks time
         travel to the versions it removes, and a reader still on one of them). No snapshot fence is
@@ -2257,11 +2248,11 @@ class _DeltaDML:
         return True
 
     def _insert_replace_where(self, m) -> bool:
-        """`insert into <t> replace where <pred> <select|values>`: delta_rs replaceWhere — atomically
+        """`insert into <t> replace where <pred> <select|values>`: replaceWhere — atomically
         overwrite ONLY the rows matching <pred> with the body's rows, as ONE fenced commit (no torn
         delete-then-append window). Pinned to the version read (CAS, ``max_commit_retries=0``): a
-        concurrent commit since then fails it loud. <pred> is a CAST-free expression over the target's
-        columns (delta_rs/datafusion). Partition columns are preserved. Returns False (pass through) if
+        concurrent commit since then fails it loud. <pred> is DuckDB SQL over the target's
+        columns (``engine.replace_rows``). Partition columns are preserved. Returns False (pass through) if
         <t> isn't a live Delta table."""
         rel = m.group("rel").strip()
         schema, identifier, loc = self._resolve(rel)
@@ -2277,9 +2268,9 @@ class _DeltaDML:
         body = rest[bi:].strip()
         if not predicate:
             raise ValueError("INSERT … REPLACE WHERE requires a <predicate> before the body")
-        # Project the body onto the target schema (positional, like INSERT) BEFORE handing it to
-        # delta_rs replaceWhere — which otherwise matches by name and rejects positional columns
-        # (SELECT 501, 2, 'x') that a plain INSERT accepts. Same projection contract as the append.
+        # Project the body onto the target schema (positional, like INSERT) BEFORE the replaceWhere, so
+        # positional columns (SELECT 501, 2, 'x') that a plain INSERT accepts work here too. Same
+        # projection contract as the append.
         data = self._project_onto_schema(loc, None, f"({body})")
         try:
             pcols = list(self._pinned(loc).metadata().partition_columns or [])
@@ -2351,8 +2342,8 @@ def handle(cursor, root_path, storage_options, sql: str, default_schema=None,
     """Apply ``sql`` to Delta if it's a DML form targeting a duckrun-managed relation, using
     ``cursor`` to evaluate any SELECT body and to (re)create the ``delta_scan`` view.
 
-    Every handled form goes through delta_rs (``engine.write_delta`` / ``DeltaTable.delete`` /
-    ``.update``), which carries ``storage_options`` and so works on local AND abfss/OneLake stores.
+    Every handled form goes through the engine (DuckDB writes the parquet, delta_rs commits) with
+    ``storage_options``, and so works on local AND abfss/OneLake stores.
     ``default_schema`` resolves an unqualified table name (the connection API has a current
     database; the dbt path always renders fully-qualified names so passes None). ``view_prefix``
     (connection API, workspace catalogs only) is the quoted ``"ws"."lh"`` the delta_scan views nest
@@ -2361,7 +2352,7 @@ def handle(cursor, root_path, storage_options, sql: str, default_schema=None,
     anything unrecognized, or (for the mutate forms) a target that isn't a Delta table.
 
     A MULTI-statement script (``delete …; insert …`` — e.g. Elementary's delete+insert upsert) is
-    split into its top-level statements and each is routed individually: Delta-DML to delta_rs,
+    split into its top-level statements and each is routed individually: Delta-DML to the engine,
     anything else run natively on ``cursor``. dbt-duckdb would hand the whole script to DuckDB, but
     duckrun intercepts per-cursor, so a leading DELETE/INSERT against a Delta relation must not
     swallow the rest of the script as its own predicate/body. (The connection API rejects multi-

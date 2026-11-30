@@ -9,7 +9,7 @@
 
 -- dbt-duckdb's PORTABLE spelling of insert-only (#20): a merge whose matched clause does nothing.
 -- It must resolve to exactly what events_insert.sql (incremental_strategy='insert') does — the same
--- rows AND the same cheap plain-append commit, not a delta_rs merge.
+-- rows AND the same cheap plain-append commit, not a copy-on-write merge.
 {% if is_incremental() %}
 select id::bigint as id, value::bigint as value from (values (1, 111), (11, 110)) as t(id, value)
 {% else %}

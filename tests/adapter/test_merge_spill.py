@@ -1,12 +1,11 @@
-"""merge_delta memory spill: cross-platform RAM detection and the max_spill_size knob.
+"""merge_delta memory: cross-platform RAM detection, the memory_limit pin, and post-write maintenance.
 
-delta_rs only builds a disk-spilling merge session when ``max_spill_size`` is set; otherwise
-the merge runs under an unbounded memory pool and can OOM on large upserts. duckrun defaults
-the cap to a fraction of the *effective* memory limit (min of physical RAM, the cgroup cap, and
-currently-available RAM) and lets a model override it via ``merge_max_spill_size``. DuckDB itself
-is bounded once, at session setup, by the ``configure_duckdb_session`` memory_limit pin (85% of
-the effective limit — its own default is 80% of *host* RAM, blind to containers); there is no
-per-model or per-path tightening beyond that. These tests pin that wiring down.
+DuckDB runs every MERGE and is bounded once, at session setup, by the ``configure_duckdb_session``
+memory_limit pin (85% of the *effective* limit — min of physical RAM, the cgroup cap, and
+currently-available RAM; DuckDB's own default is 80% of *host* RAM, blind to containers), spilling
+to its ``temp_directory`` past it. There is no per-model or per-path tightening beyond that.
+``max_spill_size`` / ``merge_max_spill_size`` are accepted no-ops since 0.6.0. These tests pin that
+wiring down.
 """
 import re
 import threading
@@ -216,7 +215,7 @@ def test_pin_noop_when_effective_limit_unknown(monkeypatch):
 # ---------------------------------------------------------------- end to end
 
 def test_merge_with_default_spill_upserts_correctly(tmp_path):
-    """The real delta_rs merge path still produces a correct upsert with the spill default on."""
+    """The copy-on-write merge produces a correct upsert."""
     path = str(tmp_path / "t")
     engine.write_delta(path, _table([1, 2, 3]), "overwrite")  # v0
     # update id=3, insert id=4
@@ -226,7 +225,7 @@ def test_merge_with_default_spill_upserts_correctly(tmp_path):
 
 
 def test_merge_with_explicit_spill_size_upserts_correctly(tmp_path):
-    """An explicit (bounded) max_spill_size also produces the correct upsert."""
+    """An explicit max_spill_size (a no-op since 0.6.0, warned) still produces the correct upsert."""
     path = str(tmp_path / "t")
     engine.write_delta(path, _table([1, 2, 3]), "overwrite")
     engine.merge_delta(
@@ -328,8 +327,9 @@ def test_maintain_is_non_fatal_when_compaction_loses_the_race(monkeypatch):
     must be swallowed (logged, not raised) — otherwise dbt fails a model whose data succeeded."""
     monkeypatch.setattr(engine, "compaction_debt", _debt(8, 2 * engine._TARGET_FILE_SIZE))
     monkeypatch.setattr(engine, "_delta_table", lambda path, so: _MaintDT())
-    # Must NOT raise, even though optimize.compact() raises CommitFailedError. A real (non-None)
-    # cursor is required for _maintain to proceed past the no-cursor guard to the compaction.
+    # Must NOT raise, whatever the compaction raises against the stand-in table (_maintain swallows
+    # every post-commit error). A real (non-None) cursor is required for _maintain to proceed past
+    # the no-cursor guard to the compaction.
     engine._maintain(duckdb.connect(), "some/path", storage_options=None)
 
 
@@ -367,7 +367,7 @@ def test_cleanup_gate_counts_commits_since_last_cleanup(monkeypatch):
     assert engine._cleanup_due(path, _MaintDT(version=60)) is True    # 60 - 10 = 50 >= 50
 
 
-# ------------------------------------------- disk spill cap: flat reserve on big disks
+# ------------------------------------------- disk helper (the delta_rs disk spill cap it served is gone)
 
 def _fake_disk(monkeypatch, free_bytes):
     import shutil as _shutil

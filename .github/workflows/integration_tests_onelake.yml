@@ -374,7 +374,7 @@ jobs:
   breaker:
     # The chaos harness (tests/integration_tests/onelake_breaker/onelake_breaker.py) pointed at LIVE OneLake: N worker
     # processes hammer one Delta table through conn.sql() while a dedicated compactor loops VACUUM
-    # (optimize.compact, dataChange=false) alongside them. It checks the same 9 invariants as the local
+    # (DuckDB compaction, dataChange=false) alongside them. It checks the same 9 invariants as the local
     # breaker (cores.yml) AND publishes a throughput (QPS) + compaction-concurrency report to the step
     # summary — proving a concurrent compaction never loses a writer's commit (a lost race is caught,
     # not fatal). Small worker/op counts: the OneLake round-trip dominates, so keep it cheap.

@@ -61,7 +61,7 @@ _CREATE_TEMP_RE = re.compile(r"^create\s+(or\s+replace\s+)?(temp|temporary)\b", 
 # via delta_rs and can't join it — so we track whether one is open and reject Delta DML inside it.
 _TXN_VERB_RE = re.compile(r"^(begin|start|commit|rollback|end|abort)\b", re.IGNORECASE)
 
-# DML forms that genuinely can't be expressed through delta_rs (delta_dml.handle never applies them):
+# DML forms duckrun does not support (delta_dml.handle never applies them):
 # rejected up front with a form-specific pointer rather than letting DuckDB raise a cryptic error on
 # the read-only delta_scan view (or, for UPDATE … FROM, silently mangling the SET clause).
 # leading `\b`: _find_top_level probes every depth-0 index (see delta_dml._find_top_level).
@@ -966,8 +966,8 @@ class DuckSession:
 
     def _handle_delta_write(self, entry, query: str, default_schema, view_prefix=None) -> bool:
         """Route a Delta write through ``delta_dml.handle``. Memory is already handled: the session's
-        ``memory_limit`` was pinned once at connect (``configure_duckdb_session``), and a ``MERGE``'s
-        delta_rs pool is bounded by its own spill caps behind the merge gate in the engine."""
+        ``memory_limit`` was pinned once at connect (``configure_duckdb_session``), and every write,
+        ``MERGE`` included, runs in DuckDB under it."""
         return delta_dml.handle(self.con, entry.root_path, entry.storage_options,
                                 query, default_schema=default_schema, view_prefix=view_prefix)
 
@@ -979,30 +979,31 @@ class DuckSession:
         Reads pass straight through to DuckDB over the ``delta_scan`` views (time-travel works for
         free — ``conn.sql("from delta_scan('path', version => 0)")``).
 
-        Delta **DML** is applied to the Delta table via delta_rs (works local AND on OneLake):
+        Delta **DML** is applied to the Delta table — DuckDB writes the parquet, delta_rs commits (works
+        local AND on OneLake):
         ``create table … as select`` (overwrite), ``insert into … select``/``insert into … values``
         (append), ``insert with schema evolution into …`` (append that widens the table with the
-        source's new columns), ``delete``/``update`` (delta_rs delete/update), ``alter table … add /
+        source's new columns), ``delete``/``update`` (copy-on-write), ``alter table … add /
         drop / rename column``, ``alter table … set tblproperties (…)``, ``drop table`` (deletes the
         table's folder), ``truncate [table]`` (every row deleted, the table kept), and ``merge into …
-        using … on … when …`` (delta_rs upsert). Time travel is DuckDB's syntax:
+        using … on … when …`` (copy-on-write MERGE). Time travel is DuckDB's syntax:
         ``t AT (VERSION => n)`` / ``t AT (TIMESTAMP => ts)``.
         After a DML statement the catalog is refreshed.
 
         ``vacuum <table>`` repurposes DuckDB's VACUUM verb for Delta maintenance: it compacts the
-        table's small files (delta_rs ``optimize.compact``, dataChange=false) and vacuums files
+        table's small files in DuckDB (dataChange=false) and vacuums files
         tombstoned past the retention window. (Compaction also runs automatically after writes; this
         is the manual button.)
 
-        ``insert into <t> replace where <pred> select …`` (delta_rs ``replaceWhere``, the Spark/Delta
+        ``insert into <t> replace where <pred> select …`` (``replaceWhere``, the Spark/Delta
         spelling): atomically overwrite ONLY the rows matching ``<pred>`` with the SELECT's rows, in a
         single fenced commit (pinned to the version read — a concurrent write fails it loud). ``<pred>``
-        is a CAST-free expression over the target's columns; partition columns are preserved.
+        is DuckDB SQL over the target's columns; partition columns are preserved.
 
-        A SQL ``merge`` must reference the literal ``target`` and ``source`` aliases in the ``ON``
-        condition and ``WHEN`` clauses (``merge into t using s on target.id = source.id when matched
-        then update set * when not matched then insert *``) — duckrun renames the merge relations to
-        those names. ``CREATE TEMP/VIEW`` and other DuckDB-local scratch DDL pass through to DuckDB.
+        A SQL ``merge``'s ``ON`` condition and ``WHEN`` clauses may use the literal ``target`` /
+        ``source`` aliases (``merge into t using s on target.id = source.id when matched then update
+        set * when not matched then insert *``), the statement's own aliases, or the relation names —
+        duckrun normalizes them to ``target`` / ``source``. ``CREATE TEMP/VIEW`` and other DuckDB-local scratch DDL pass through to DuckDB.
 
         A DML statement returns a one-row ``status`` relation (there is no result set to hand back);
         the write has already been applied to Delta.

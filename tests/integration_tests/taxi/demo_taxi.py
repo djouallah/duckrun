@@ -668,7 +668,7 @@ def run_taxi_demo(conn, schema):
             f"{len(guards)} safety rails held")
 
     _part("Part 4 · the full MERGE surface — a real recompute, applied in one conn.sql MERGE",
-          "duckrun's MERGE is the COMPLETE delta-rs TableMerger — matched UPDATE (arbitrary expressions, "
+          "duckrun's MERGE takes the full clause surface — matched UPDATE (arbitrary expressions, "
           "CASE) / matched DELETE / NOT MATCHED INSERT / NOT MATCHED BY SOURCE delete, any number of "
           "clauses applied in order. Both steps drive ONE conn.sql MERGE off a fresh recompute over the "
           "'trips' fact (a subquery — the real ETL shape, no hand-typed VALUES).")

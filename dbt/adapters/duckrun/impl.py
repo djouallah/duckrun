@@ -95,8 +95,8 @@ class DuckrunAdapter(DuckDBAdapter):
         if engine.RUN_THREADS > 1:
             logger.info(
                 f"duckrun: running {engine.RUN_THREADS} threads; concurrent writers share one "
-                f"pinned DuckDB memory_limit, and delta_rs merges serialize on a gate — each "
-                f"holding the full spill cap while other threads keep running the cheap paths"
+                f"pinned DuckDB memory_limit (DuckDB spills to disk past it), and a microbatch "
+                f"model's batches still run in order"
             )
 
     @available

@@ -250,7 +250,7 @@ def test_incremental_strategy_two_runs(tmp_path, strategy):
 
 def test_merge_materialize_source_two_runs(tmp_path):
     """merge with merge_materialize_source=true (review #14): the model is staged once into a temp
-    table before the guards + delta_rs merge. Result must match the ordinary merge upsert."""
+    table before the guards + merge. Result must match the ordinary merge upsert."""
     wh = _wh(tmp_path)
     assert _dbt(wh, "seed").success
     assert _dbt(wh, "run", "--select", "+events_merge_materialized", "--vars", "{load: 1}").success

@@ -17,8 +17,8 @@ V1..V9), with three differences:
      After the run, _throughput() reports committed ops/sec and p50/p95/max latency, overall and per
      op-kind — the network round-trip is what you're measuring here, not the engine.
 
-  3. COMPACTION CONCURRENCY.  A dedicated compactor process runs `VACUUM acct` (delta_rs
-     optimize.compact, dataChange=false, then a retention vacuum) on a loop WHILE the writers hammer
+  3. COMPACTION CONCURRENCY.  A dedicated compactor process runs `VACUUM acct` (DuckDB
+     compaction, dataChange=false, then a retention vacuum) on a loop WHILE the writers hammer
      the table. It's the manual button for the same maintenance duckrun fires automatically after
      writes. Because a compaction is a separate Delta commit that changes layout but not data, a
      writer commit and a compaction commit that race resolve cleanly: the loser (usually the
@@ -204,7 +204,7 @@ def worker_main(root: str, scratch: str, schema: str, wid: int, n_ops: int, seed
 # --------------------------------------------------------------------------- compactor (concurrency demo)
 
 def compactor_main(root: str, scratch: str, schema: str, sentinel: str, interval: float) -> None:
-    """A dedicated maintainer: loop `VACUUM acct` (delta_rs optimize.compact, dataChange=false, then a
+    """A dedicated maintainer: loop `VACUUM acct` (DuckDB compaction, dataChange=false, then a
     retention vacuum) until the supervisor drops the done-sentinel. Every attempt is timed and logged
     to compactor.jsonl with the numFiles/version before→after; a CommitFailedError (a compaction that
     lost the commit race to a writer whose data already landed) is CAUGHT and recorded as a lost race,
@@ -490,7 +490,7 @@ def _report(scratch, n_workers, root, schema, stats, version):
     if comp is None:
         lines += ["_(no dedicated compactor ran)_", ""]
     else:
-        lines += ["A separate process ran `VACUUM acct` (optimize.compact, dataChange=false) on a loop "
+        lines += ["A separate process ran `VACUUM acct` (compaction, dataChange=false) on a loop "
                   "while the writers committed. Lost commit races are caught, not fatal — the data "
                   "commit already landed; V1..V9 above prove no row changed.", "",
                   "| metric | value |", "|---|---|",
@@ -796,7 +796,7 @@ def main():
     ap.add_argument("--kill", action="store_true", help="SIGKILL workers at random moments")
     ap.add_argument("--kill-delay", type=float, default=2.0)
     ap.add_argument("--compact-interval", type=float, default=2.0,
-                    help="seconds between concurrent VACUUM (optimize.compact) passes; 0 disables the compactor")
+                    help="seconds between concurrent VACUUM (compaction) passes; 0 disables the compactor")
     ap.add_argument("--fence", action="store_true",
                     help="run ONLY the deterministic read-target fence probe (V9), no chaos")
     ap.add_argument("--attest-declare", action="store_true",

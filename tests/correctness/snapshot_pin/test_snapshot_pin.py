@@ -270,8 +270,8 @@ def test_insert_race_is_fenced(tmp_path):
     vB and appends only the unmatched rows, so the append must be fenced to vB — a foreign writer
     that commits in between makes the anti-join stale. Even though the batch only INSERTs a disjoint
     new key (id=11), the run fails loud, no lost update. We patch the fenced primitive used today
-    (append_if_unchanged), the unfenced one (write_delta), and the delta-rs merge this strategy used
-    before it was computed in DuckDB — so a revert to any of them still fires the race."""
+    (append_if_unchanged), the unfenced one (write_delta), and merge_delta, which this strategy
+    went through before the anti-join — so a revert to any of them still fires the race."""
     res, rows = _race(tmp_path, "events_insert",
                       ["append_if_unchanged", "write_delta", "merge_delta"])
     assert not res.success                          # OCC conflict — the run failed

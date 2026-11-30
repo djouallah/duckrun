@@ -9,12 +9,10 @@ name: merge_spill
 #
 # Disk: the current ubuntu-latest image is a SINGLE ~145 GB root volume (~86 GB free; /mnt is just
 # a directory on it — the old separate data disk no longer exists), and ~59 GB of it is preinstalled
-# toolchains. The update-only whole-table merge's DataFusion disk spill at SF=10 with the 128 MB
-# file geometry is ~66-68 GB — exactly the free space left, which made the gate a coin flip (the
-# v0.4.62 and v0.4.63 release runs both died on "Resources exhausted"; SF=9 was tried and was a
-# coin flip too). The first step below deletes the unused toolchains, lifting free space to
-# ~110 GB, so the auto-derived spill cap (free minus the 8 GiB reserve) clears the demand with
-# real margin. NEVER runs on push/PR: it is a RELEASE GATE (workflow_call from publish.yml — a tag
+# toolchains. Every MERGE runs in DuckDB, which spills past its pinned memory_limit to its
+# temp_directory on that same volume (DuckDB's own max_temp_directory_size default: 90% of free
+# disk). The first step below deletes the unused toolchains, lifting free space to ~110 GB, so a
+# whole-table merge's spill has real margin. NEVER runs on push/PR: it is a RELEASE GATE (workflow_call from publish.yml — a tag
 # publishes only if it passes) and can be run by hand (workflow_dispatch) to find the ceiling.
 
 on:
@@ -48,9 +46,9 @@ jobs:
           extra-packages: tpchgen-cli
 
       - name: Free the runner disk for spill (~59 GB of the single volume is preinstalled toolchains)
-        # The spill, the dataset, the warehouse, and the OS all share the one root volume, and the
-        # spill cap is auto-derived from free space at merge start — reclaiming the unused
-        # toolchains is what buys SF=10 its headroom. /opt/hostedtoolcache/Python stays: the
+        # The spill, the dataset, the warehouse, and the OS all share the one root volume, and
+        # DuckDB's spill limit follows free disk — reclaiming the unused toolchains is what buys
+        # SF=10 its headroom. /opt/hostedtoolcache/Python stays: the
         # setup-python action needs it.
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \

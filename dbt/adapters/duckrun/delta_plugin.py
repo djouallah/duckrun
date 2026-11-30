@@ -2,9 +2,9 @@
 dbt-duckdb plugin that materializes a model relation as a Delta Lake table.
 
 This is the one piece dbt-duckdb lacks: a Delta *write*. The plugin stashes the DuckDB
-connection (``configure_connection``), and on ``store()`` hands the model relation
-straight to delta_rs. DuckDB relations expose the Arrow C-stream interface, which
-deltalake 1.x consumes directly, so there is no pyarrow dependency.
+connection (``configure_connection``), and on ``store()`` hands the model relation to
+the engine: DuckDB writes the parquet files and delta_rs commits them. No pyarrow
+dependency.
 """
 import os
 import re
@@ -38,8 +38,8 @@ class Plugin(BasePlugin):
         """The DuckDB cursor this thread is working on, or None.
 
         PER THREAD, not per plugin: dbt instantiates the plugin ONCE per environment but gives every
-        worker thread its own cursor, and store() hands that cursor's relation to delta_rs as a live
-        Arrow stream. A single shared slot meant the last configure_cursor won, so at threads>1 two
+        worker thread its own cursor, and store() writes that cursor's relation on the same
+        connection. A single shared slot meant the last configure_cursor won, so at threads>1 two
         models would stream from one DuckDB connection — which DuckDB rejects outright ("Attempting
         to execute an unsuccessful or closed pending query result"). Keeping it thread-local is what
         keeps each model's stream on the cursor that staged it."""
@@ -79,8 +79,8 @@ class Plugin(BasePlugin):
             pass
         # Always-on session tuning (preserve_insertion_order=false, a temp_directory to spill to,
         # and the one memory_limit pin — 85% of the effective limit, tighten-only, all thread
-        # counts). No per-model memory tuning happens after this; delta_rs merges are bounded by
-        # their own spill caps behind the merge gate.
+        # counts). No per-model memory tuning happens after this; every write, MERGE included, runs
+        # in DuckDB under that one limit.
         try:
             engine.configure_duckdb_session(conn)
         except Exception:  # best-effort tuning: a failure just leaves DuckDB's defaults in place
@@ -236,7 +236,7 @@ class Plugin(BasePlugin):
                 cfg, incremental, full_refresh, exists, _resolved_strategy))
 
         # MERGE-path materialization (#14): the not-null guard, the merge cardinality guard and
-        # delta_rs's source collection must all see IDENTICAL rows, or a nondeterministic model
+        # the MERGE itself must all see IDENTICAL rows, or a nondeterministic model
         # (now(), a moved external source) lets the guards vouch for rows that aren't the ones
         # written. Merge-only: the profiled overwrite path stages its own substrate below.
         src_tmp = None
@@ -313,7 +313,7 @@ class Plugin(BasePlugin):
                 data = cur.sql(select_body)
 
             # Contract NOT NULL enforcement (config(contract={enforced:true}) with a not_null column
-            # constraint). duckrun writes via delta_rs, not SQL DDL, so dbt-core's column-constraint
+            # constraint). duckrun commits via delta_rs, not SQL DDL, so dbt-core's column-constraint
             # DDL never runs. Guard the staged rows BEFORE any write: a null in a not-null column
             # raises, and because nothing has been written yet the prior Delta version is untouched
             # (the rollback the constraint tests assert). Message carries "NOT NULL constraint failed"
@@ -370,12 +370,10 @@ class Plugin(BasePlugin):
 
             # insert (insert-only) is the one incremental shape that never removes a row, so it is a
             # PURE APPEND — computed as a DuckDB anti-join and committed with `add` actions only, no
-            # target file rewritten. delta_rs's merge produces the same table at a cost that scales with
-            # the target's partition span instead of the batch. The advanced clause surface
+            # target file rewritten. The advanced clause surface
             # (merge_clauses / merge_update_set_expressions) takes the _store_merge branch below instead,
             # but lands at the SAME engine seam — so a clause list that IS insert-only (dbt-duckdb's
-            # `merge_clauses: {when_matched: [{action: do_nothing}]}`) gets the anti-join too. The
-            # documented way back to delta_rs, for either spelling, is `merge_streamed_exec: true`.
+            # `merge_clauses: {when_matched: [{action: do_nothing}]}`) gets the anti-join too.
             if (strategy == "insert"
                     and self._custom_merge_clauses(cfg, data.columns, unique_key) is None):
                 self._validate_merge_config(cfg)
@@ -385,9 +383,8 @@ class Plugin(BasePlugin):
                     (cfg.get("on_schema_change") or "ignore").lower(), path, data, storage_options
                 )
                 # No per-model memory tuning: the session pin covers every path, and the anti-join
-                # runs at DuckDB's full pinned limit. The merge overrides are forwarded so the
-                # `merge_streamed_exec: true` escape hatch (and the spill caps, should the engine
-                # fall through to a real delta_rs merge) work on this spelling too.
+                # runs at DuckDB's full pinned limit. The merge overrides are forwarded so they
+                # behave as on the merge spelling (the spill knobs are no-ops that warn).
                 with engine.mem_profile("insert", con=cur):
                     self._store_insert(
                         path, cur, name, data, unique_key, storage_options,
@@ -620,11 +617,11 @@ class Plugin(BasePlugin):
         ``partition_by`` / ``sort_by`` are forwarded even though a merge writes into whatever
         partitioning the table already has: an insert-only clause list is ROUTED to the anti-join +
         plain append inside ``engine.merge_delta_clauses``, and that append needs them for the exact
-        partition ``IN`` probe filter (``engine.probe_filters``) and the write order. They are inert on
-        the delta_rs merge branch, which never reads them."""
+        partition ``IN`` probe filter (``engine.probe_filters``) and the write order. The copy-on-write merge
+        reads ``sort_by`` for its rewritten files and keeps the existing partitioning."""
         # Validate the merge config shape FIRST — before any Delta access, memory tuning, or
-        # write — so an invalid config fails fast and cleanly (no partial/late delta_rs
-        # "Schema error" after the log has moved). Messages mirror dbt-duckdb's
+        # write — so an invalid config fails fast and cleanly (no partial/late error after the log
+        # has moved). Messages mirror dbt-duckdb's
         # validate_merge_config so the behavior is portable.
         self._validate_merge_config(cfg)
         if not unique_key:
@@ -635,16 +632,15 @@ class Plugin(BasePlugin):
         # shared chokepoint for the dbt merge/insert strategies AND the DataFrame/SQL merge API),
         # so the cardinality rule is enforced identically across every merge path.
         # on_schema_change: detect added/removed columns vs the existing table and
-        # decide whether to let delta_rs evolve the schema (or fail). Default 'ignore'.
+        # decide whether to evolve the schema (or fail). Default 'ignore'.
         on_schema_change = (cfg.get("on_schema_change") or "ignore").lower()
         evolve_schema, existing_cols = self._resolve_schema_change(
             on_schema_change, path, data, storage_options
         )
-        # streamed_exec: default False so delta_rs collects the source and uses its stats to
-        # prune the target (right for small incremental deltas into a large table). A model
-        # whose source is itself huge can set merge_streamed_exec=true to stream it instead.
+        # merge_streamed_exec: no longer changes how the merge runs; true only skips the
+        # source-uniqueness check (engine._merge_cardinality_guard).
         sx = cfg.get("merge_streamed_exec")
-        # merge_clauses / merge_update_set_expressions need delta_rs's full ordered clause list
+        # merge_clauses / merge_update_set_expressions need the full ordered clause list
         # (matched-delete, multiple matched clauses, custom SET expressions) — divert to the
         # clause-core. Everything else stays on the byte-identical flat-kwarg merge_delta path.
         clause_specs = self._custom_merge_clauses(cfg, data.columns, unique_key)
@@ -1030,7 +1026,7 @@ class Plugin(BasePlugin):
     @staticmethod
     def _delete_insert_predicates(incremental_predicates) -> list:
         """Normalize ``incremental_predicates`` (a list of SQL strings, or one string) to target-side
-        predicates for the delta_rs DELETE — dropping dbt's ``DBT_INTERNAL_DEST`` alias, since the
+        predicates for the delete — dropping dbt's ``DBT_INTERNAL_DEST`` alias, since the
         delete runs against the target table directly.
 
         The alias strip is quote-aware (via ``sqlscan``) so a ``DBT_INTERNAL_DEST.`` appearing inside
@@ -1055,7 +1051,7 @@ class Plugin(BasePlugin):
         """Raise if any of ``columns`` contains a NULL in the staged relation ``name``.
 
         A pre-write DuckDB guard query — the honest, engine-agnostic way to enforce a contract
-        NOT NULL constraint when the materialization is a delta_rs write rather than SQL DDL.
+        NOT NULL constraint when the materialization is a Delta write rather than SQL DDL.
         Runs before the Delta write, so a violation leaves the existing table (and its version)
         untouched. The double-quoted identifiers handle column names that need quoting.
 
@@ -1081,11 +1077,10 @@ class Plugin(BasePlugin):
         """Fail fast on an invalid merge config, BEFORE any Delta access or write.
 
         Ported from dbt-duckdb's ``validate_merge_config`` macro (and its helpers) so the error
-        messages match exactly — duckrun otherwise passes raw config to delta_rs, which dies
-        late with a generic "Schema error" *after* it has started touching the table. The shape
-        checks (string / list / dict, merge_clauses structure, basic-vs-clauses conflict) are
-        engine-agnostic, so validating them here is honest even though delta_rs doesn't act on
-        every key. All problems are collected and raised together.
+        messages match exactly — a bad config would otherwise fail late, *after* the merge has
+        started touching the table. The shape checks (string / list / dict, merge_clauses
+        structure, basic-vs-clauses conflict) are engine-agnostic, so validating them here is
+        honest even though duckrun doesn't act on every key. All problems are collected and raised together.
         """
         def is_string(v):
             return isinstance(v, str)
@@ -1193,19 +1188,19 @@ class Plugin(BasePlugin):
             raise CompilationError("MERGE configuration errors:\n" + "\n".join(errors))
 
         # Shape is valid — now REJECT (don't silently ignore) any present-and-valid merge config
-        # whose *semantics* delta_rs can't express. Accepting these and then quietly running a plain
+        # whose *semantics* duckrun can't express. Accepting these and then quietly running a plain
         # upsert is the same silent-divergence class as the WS1 data-loss bug: the run is green but
         # the result ignores what the user asked for. merge_update_condition / merge_insert_condition
-        # ARE honored (delta_rs per-clause predicates — see merge_delta), so they are NOT rejected;
+        # ARE honored (per-clause predicates — see merge_delta), so they are NOT rejected;
         # merge_update_columns / merge_exclude_columns / incremental_predicates are honored too.
-        # merge_clauses and merge_update_set_expressions ARE honored now (translated to delta_rs's
-        # full TableMerger clause list — see _custom_merge_clauses), so they are not rejected.
+        # merge_clauses and merge_update_set_expressions ARE honored now (translated to the
+        # ordered clause list — see _custom_merge_clauses), so they are not rejected.
         # (merge_returning_columns is a caller-side return value duckrun never surfaces, so ignoring
         # it changes no table state — left unflagged.)
         unsupported = [k for k in ("merge_on_using_columns",) if cfg.get(k)]
         if unsupported:
             raise CompilationError(
-                "duckrun cannot honor these merge configs (delta_rs has no equivalent), and "
+                "duckrun cannot honor these merge configs (it has no equivalent), and "
                 "refuses to run them as a plain upsert because that would silently ignore what you "
                 "asked for: " + ", ".join(unsupported) + ". Supported merge controls: unique_key, "
                 "merge_update_columns, merge_exclude_columns, merge_update_condition, "
@@ -1217,7 +1212,7 @@ class Plugin(BasePlugin):
     @staticmethod
     def _rewrite_merge_aliases(expr):
         """Rewrite dbt's standard merge aliases (DBT_INTERNAL_DEST/SOURCE) to the target/source
-        aliases delta_rs uses here. Returns None unchanged so an absent condition stays absent."""
+        aliases the merge clauses use. Returns None unchanged so an absent condition stays absent."""
         if not expr:
             return None
         return str(expr).replace("DBT_INTERNAL_DEST", "target").replace("DBT_INTERNAL_SOURCE", "source")
@@ -1228,7 +1223,7 @@ class Plugin(BasePlugin):
 
         duckrun folds ``incremental_predicates`` into the merge condition
         (``target.k = source.k AND <predicate>``). A bare column there (e.g. ``id != 2``) exists
-        on BOTH the source and target, so delta_rs rejects it as an ambiguous reference. dbt's
+        on BOTH the source and target, so the MERGE rejects it as an ambiguous reference. dbt's
         ``incremental_predicates`` constrain the existing/target rows (the delete+insert delete, the
         merge ON), so we qualify bare column tokens to ``target.``. Only exact column-name tokens
         that aren't already qualified (preceded by ``.``) or quoted/literal are rewritten — literals
@@ -1241,7 +1236,7 @@ class Plugin(BasePlugin):
     @classmethod
     def _merge_predicates(cls, cfg: dict, columns=None):
         """dbt ``incremental_predicates`` (or ``predicates``), with dbt's standard merge
-        aliases rewritten to the ones delta_rs uses here and bare column refs qualified to
+        aliases rewritten to the ones the merge clauses use and bare column refs qualified to
         ``target.`` (see ``_qualify_predicate``)."""
         preds = cfg.get("incremental_predicates") or cfg.get("predicates")
         if not preds:
@@ -1261,7 +1256,7 @@ class Plugin(BasePlugin):
     @classmethod
     def _custom_merge_clauses(cls, cfg: dict, columns, unique_key):
         """Return an ordered ``engine.merge_delta_clauses`` spec list when the config uses
-        ``merge_clauses`` or ``merge_update_set_expressions`` (delta_rs's full TableMerger surface),
+        ``merge_clauses`` or ``merge_update_set_expressions`` (the full ordered clause surface),
         else None so the caller stays on the standard flat-kwarg ``merge_delta`` path. The two knobs
         are mutually exclusive (``_validate_merge_config`` rejects ``merge_clauses`` mixed with the
         basic configs)."""
@@ -1292,7 +1287,7 @@ class Plugin(BasePlugin):
 
     @classmethod
     def _clause_condition(cls, cond):
-        """One clause's ``condition``, normalized to a single delta_rs predicate.
+        """One clause's ``condition``, normalized to a single clause predicate.
 
         dbt-duckdb accepts a string OR a list of strings, AND-ing the list (``merge.sql``: ``AND
         ({{ condition | join(') AND (') }})``). duckrun took the string only, so a list reached
@@ -1308,8 +1303,8 @@ class Plugin(BasePlugin):
     def _clause_mode(c: dict) -> str:
         """A clause's ``mode``, defaulting to dbt-duckdb's ``by_name``.
 
-        Upstream's ``by_name`` / ``by_position`` / ``star`` all mean *every column*, which delta_rs
-        expresses as ``update_all`` / ``insert_all``; only ``explicit`` names columns. (by-name vs
+        Upstream's ``by_name`` / ``by_position`` / ``star`` all mean *every column*, which the clause
+        specs express as ``update_all`` / ``insert_all``; only ``explicit`` names columns. (by-name vs
         by-position is a surface spelling, not a behavior duckrun can differ on — the source is
         projected onto the target's columns by name either way.)"""
         return (c.get("mode") or "by_name").lower()
@@ -1380,8 +1375,8 @@ class Plugin(BasePlugin):
     def _unsupported_action(group: str, action: str, expected: str) -> CompilationError:
         """The rejection for an action duckrun cannot run — never silently ignored.
 
-        ``error`` is a real dbt-duckdb action (it makes DuckDB raise when such a row is found); delta_rs
-        has no ERROR clause, so it is refused at compile time rather than dropped."""
+        ``error`` is a real dbt-duckdb action (it makes DuckDB raise when such a row is found); the
+        clause specs have no ERROR action, so it is refused at compile time rather than dropped."""
         extra = ""
         if action == "error":
             extra = (" dbt-duckdb's 'error' action has no delta_rs equivalent (delta_rs cannot raise "
@@ -1430,7 +1425,7 @@ class Plugin(BasePlugin):
 
     @classmethod
     def _specs_from_merge_clauses(cls, merge_clauses: dict, columns, unique_key) -> list:
-        """Translate a dbt-duckdb ``merge_clauses`` dict into delta_rs clause specs (applied in order).
+        """Translate a dbt-duckdb ``merge_clauses`` dict into engine clause specs (applied in order).
 
         Mirrors dbt-duckdb's ``merge.sql`` spelling for spelling, so one config expresses the same
         merge on both adapters (a project targeting both should not need a per-target branch):
@@ -1440,7 +1435,7 @@ class Plugin(BasePlugin):
         full-sync semantics). ``mode`` by_name / by_position / star → all columns; ``explicit`` → the
         columns named by ``update``/``insert``.
 
-        ``do_nothing`` has no delta_rs action; it becomes a marker ``engine.resolve_do_nothing`` folds
+        ``do_nothing`` has no clause-spec action; it becomes a marker ``engine.resolve_do_nothing`` folds
         away at the merge seam (first-match-wins guards on later same-kind clauses), exactly like a raw
         SQL ``THEN DO NOTHING``. Combined with the implicit defaults below, dbt-duckdb's insert-only
         spelling ``{'when_matched': [{'action': 'do_nothing'}]}`` resolves to a single unconditional
@@ -1507,7 +1502,7 @@ class Plugin(BasePlugin):
     def _resolve_schema_change(on_schema_change, path, data, storage_options):
         """Handle dbt ``on_schema_change`` for the merge path.
 
-        Returns ``(evolve, existing_columns)``: whether delta_rs should evolve the table schema
+        Returns ``(evolve, existing_columns)``: whether to evolve the table schema
         (``merge_schema``), plus the target's column list read while deciding — threaded into the
         merge (``existing_columns=``) so the evolve step doesn't re-open the same immutable
         snapshot's log for the identical answer. ``existing_columns`` is None on the ignore path
@@ -1529,8 +1524,8 @@ class Plugin(BasePlugin):
                 f"added={added or '[]'}, removed={removed or '[]'} "
                 "(on_schema_change='fail')."
             )
-        # append_new_columns / sync_all_columns: let delta_rs union in the new columns.
-        # (delta_rs can add but not drop columns, so sync_all_columns is add-only here.)
+        # append_new_columns / sync_all_columns: union in the new columns.
+        # (sync_all_columns is add-only here: a column missing from the source is not dropped.)
         return bool(added) or on_schema_change == "sync_all_columns", columns
 
     # ------------------------------------------------------------------- read

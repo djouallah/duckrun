@@ -145,15 +145,15 @@ def test_assert_not_null_passes_when_no_nulls():
 
 
 def test_validate_merge_rejects_unsupported_semantics():
-    """merge_on_using_columns has no delta_rs equivalent and is REJECTED (not silently ignored) so
+    """merge_on_using_columns has no duckrun equivalent and is REJECTED (not silently ignored) so
     a green run can't quietly diverge from what the user asked for."""
     with pytest.raises(CompilationError, match="duckrun cannot honor"):
         Plugin._validate_merge_config({"merge_on_using_columns": ["id"]})
 
 
 def test_validate_merge_allows_clause_configs():
-    """merge_clauses and merge_update_set_expressions ARE honored now (translated to delta_rs's full
-    TableMerger clause list — see _custom_merge_clauses), so they pass validation."""
+    """merge_clauses and merge_update_set_expressions ARE honored now (translated to the ordered
+    clause list — see _custom_merge_clauses), so they pass validation."""
     Plugin._validate_merge_config({"merge_clauses": {"when_matched": [{"action": "update"}]}})
     Plugin._validate_merge_config({"merge_update_set_expressions": {"v": "v + 1"}})
     # when_not_matched_by_source (full-sync delete/update) is a valid clause group too.
@@ -300,7 +300,7 @@ def test_merge_clauses_accepts_the_remaining_dbt_duckdb_spellings():
         {"clause": "not_matched_by_source", "action": "delete", "predicate": None},
     ]
 
-    # dbt-duckdb's `error` action has no delta_rs equivalent — refused loudly, never dropped.
+    # dbt-duckdb's `error` action has no clause-spec equivalent — refused loudly, never dropped.
     with pytest.raises(CompilationError, match="no delta_rs equivalent"):
         Plugin._specs_from_merge_clauses(
             {"when_matched": [{"action": "error", "error_message": "nope"}]}, cols, "id")

@@ -31,8 +31,8 @@ TEST = ["test", "--target", "dev", "--exclude", "tag:heavy"]
 # The merge working set — and thus RAM pressure, spill volume, and wall-clock — scales with the
 # number of files folded, which is min(process_limit, backlog): a big backlog capped by a small
 # process_limit is still a small merge, and a backlog below process_limit folds entirely in one go.
-# Bigger fold -> bigger SKU: more RAM keeps more of the merge in memory (DuckDB limit 0.3x RAM,
-# delta_rs max_spill_size 0.6x RAM) and a bigger disk to spill onto, trading $ for wall-clock so a
+# Bigger fold -> bigger SKU: more RAM keeps more of the merge in memory (DuckDB's pinned
+# memory_limit, 0.85x the effective limit) and a bigger disk to spill onto, trading $ for wall-clock so a
 # large fold doesn't grind for an hour. Validated points: 8 cores (~60 GiB RAM, ~275 GiB disk)
 # folded 3000 files but took ~74 min (heavy spill); 64 cores (~497 GiB RAM, ~2 TiB disk) did 1000
 # fast. Rough tiers, not a tuned optimum — "or something", but monotonic in the work.
@@ -153,9 +153,8 @@ def run_remote(cores):
     # Batched: build then test in ONE notebook (one session start, one install). This is a TEST, so
     # the notebook installs duckrun straight from THIS repo's main (not the released PyPI wheel) —
     # otherwise an adapter fix wouldn't be exercised remotely until the next release. ``cores`` is
-    # sized to the fold size by cores_for() — more RAM raises DuckDB's merge memory_limit (0.3x RAM)
-    # and delta_rs's max_spill_size (0.6x RAM), so less of a month-spanning merge spills to disk; the
-    # old "100 GB" wall was delta_rs's max_temp_directory_size default, now sized to ~80% of free disk.
+    # sized to the fold size by cores_for() — more RAM raises DuckDB's pinned memory_limit (0.85x
+    # the effective limit), so less of a month-spanning merge spills to disk.
     # No tokens passed: RemoteRunner self-acquires the Fabric control-plane and OneLake tokens from the
     # OIDC identity (auth.get_fabric_token / get_onelake_token).
     with RemoteRunner(

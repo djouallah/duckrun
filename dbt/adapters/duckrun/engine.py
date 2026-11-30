@@ -1,10 +1,9 @@
 """
 Delta Lake write engine for the duckrun dbt adapter.
 
-DuckDB produces the data and ``deltalake`` (delta_rs) materializes it. We pass the
-DuckDB relation straight through: deltalake 1.x consumes any object exposing the Arrow
-C-stream interface (``__arrow_c_stream__``), which DuckDB relations do — so there is no
-pyarrow dependency.
+DuckDB writes every parquet data file — create, append, overwrite, copy-on-write
+MERGE/UPDATE/DELETE and compaction — and ``deltalake`` (delta_rs) only reads the log and commits
+the add/remove actions, pinned to the version the write read. No pyarrow dependency.
 """
 import ctypes
 import hashlib
@@ -26,8 +25,8 @@ from dbt.adapters.duckrun import cow, dv_fallback, sortkey
 # and compaction aims at it. A row group cannot span files, so it caps segments too.
 _TARGET_FILE_SIZE = DEFAULT_TARGET_FILE_SIZE
 
-# Max distinct partition values folded into a merge's `target.p IN (…)` prune predicate. Past this the
-# IN list stops buying pruning (the source spans most of the table) and we let delta_rs plan on its own.
+# Max distinct partition values folded into the insert-only probe's `p IN (…)` filter (probe_filters).
+# Past this the IN list stops buying pruning (the source spans most of the table); min/max is used instead.
 _PART_PRUNE_MAX = 400
 
 
@@ -161,7 +160,7 @@ def _effective_mem_limit_bytes() -> Optional[int]:
     *total* node RAM — ignoring that another runtime, the kernel, and any background DuckDB job
     already hold most of it. Available RAM reflects that pressure; total RAM does not.
 
-    But *our own* resident memory (DuckDB buffers, delta_rs pool, spill-file page cache) also lowers
+    But *our own* resident memory (DuckDB buffers, Arrow batches, spill-file page cache) also lowers
     the available term, so a naive fresh sample would ratchet DOWN each model — each cap smaller partly
     because the previous model's memory hasn't been reclaimed yet, i.e. counting the process against
     itself. So add this process's RSS back into the available term: that memory is ours to reuse for
@@ -191,9 +190,9 @@ def _effective_mem_limit_source() -> str:
 
 
 # --------------------------------------------------------------- memory profiling (opt-in)
-# A merge that OOMs has three suspects sharing one process: DuckDB (producing the source), the
-# Arrow buffers delta_rs collects when streamed_exec=False, and delta_rs's own merge pool. RSS
-# alone can't tell them apart. With DUCKRUN_MEM_PROFILE set, mem_profile() samples this process's
+# A write that OOMs has more than one suspect sharing one process: DuckDB (bounded by its pinned,
+# soft memory_limit) and everything outside it — Arrow batches in flight, delta_rs reading the log
+# and committing. RSS alone can't tell them apart. With DUCKRUN_MEM_PROFILE set, mem_profile() samples this process's
 # RSS *and* DuckDB's own allocation through a write/merge and logs the split, so "who's the slob"
 # is measured, not inferred. Off by default: no thread, no samples, no overhead in production.
 
@@ -327,10 +326,9 @@ def mem_profile(label: str, con=None, interval: float = 0.1):
 # kernel OOM-kills us. 0.85 of the effective limit (which folds in available RAM, the only signal
 # that reflects the container on Fabric where the cgroup is the unlimited root) leaves ~15% for the
 # Parquet writer's row-group buffers, the Arrow batch in flight, and — the real reason for the
-# margin — DuckDB overshooting its own *soft* memory_limit. 0.85 + the 0.6 merge cap above
-# deliberately "sum past 1.0": they are not shares of a divided budget but two independent
-# guardrails on different consumers, and measurement shows they never peak together (DuckDB is
-# near-idle while a delta_rs merge runs). Safe because the job owns the machine (effective folds in
+# margin — DuckDB overshooting its own *soft* memory_limit. DuckDB executes every write, MERGE
+# included, under this one limit and spills to its temp_directory past it. Safe because the job
+# owns the machine (effective folds in
 # currently-free RAM, so the OS/other processes are already excluded); on a shared box, drop back
 # toward 0.8 to leave slack for other tenants growing mid-run.
 _MEM_LIMIT_FRACTION = 0.85
@@ -388,9 +386,8 @@ def configure_duckdb_session(con) -> None:
     ``preserve_insertion_order=false``, ``parquet_metadata_cache=true``, and a ``temp_directory`` to
     spill to. These are NOT the memory split — they're correctness/perf tuning for every connection.
 
-    preserve_insertion_order=false: with DuckDB's default (true), streaming a large result into
-    delta_rs makes DuckDB buffer the *whole* result to keep row order, which OOMs big writes /
-    merges. Delta tables are unordered and explicit ORDER BY still works, so duckrun turns it
+    preserve_insertion_order=false: with DuckDB's default (true), a large COPY / MERGE makes DuckDB
+    buffer far more of the result to keep row order, which OOMs big writes / merges. Delta tables are unordered and explicit ORDER BY still works, so duckrun turns it
     off by default — users no longer need to set it in their profile ``settings``.
 
     parquet_metadata_cache=true: DuckDB defaults this OFF because a cached parquet footer goes stale
@@ -403,8 +400,8 @@ def configure_duckdb_session(con) -> None:
     The ``memory_limit`` is pinned ONCE here, for every connection at any thread count
     (``_pin_memory_limit``): 85% of the container-aware effective limit, tighten-only so an
     explicit lower profile limit wins. There is no per-model or per-path memory dance beyond
-    this — delta_rs merges are bounded separately by their own spill caps (``_merge_spill_caps``)
-    and serialized on ``_MERGE_GATE``."""
+    this: every write, MERGE included, runs in DuckDB under this limit and spills to
+    ``temp_directory`` (set below) past it."""
     _pin_memory_limit(con)
     try:
         con.execute("SET preserve_insertion_order=false")
@@ -419,9 +416,9 @@ def configure_duckdb_session(con) -> None:
         pass
     # Spill location for BOTH DuckDB (temp_directory) and delta_rs / Python tempfile (TMPDIR). On a
     # Fabric notebook /home/trusted-service-user/work is a ~135 GiB local disk while / and /tmp are a
-    # cramped ~19 GiB overlay; delta_rs stages writes to TMPDIR (default /tmp) and DuckDB spills to
-    # temp_directory, so a large merge fills /tmp. Point both at the work disk. delta_rs (Rust) only
-    # reads the TMPDIR env — SET temp_directory alone won't move it — so export TMPDIR too. Off Fabric
+    # cramped ~19 GiB overlay; DuckDB spills a large merge to temp_directory, and anything staged
+    # via TMPDIR (default /tmp) would land on the overlay. Point both at the work disk. delta_rs
+    # (Rust) only reads the TMPDIR env — SET temp_directory alone won't move it — so export TMPDIR too. Off Fabric
     # the work dir is absent: keep the cwd-based DuckDB spill and leave TMPDIR (system temp) untouched.
     _work = "/home/trusted-service-user/work"
     on_fabric = os.path.isdir(_work)
@@ -460,9 +457,8 @@ def _pin_memory_limit(con) -> None:
     (``_MEM_LIMIT_FRACTION``) of the container-aware effective limit. This is the only place
     duckrun touches ``memory_limit`` — there is no per-model or per-path tightening. Bounding
     DuckDB matters because its own default is 80% of *host* physical RAM, blind to
-    cgroups/containers (the original Fabric OOM); bounding it *further* around merges does not:
-    profiling showed delta_rs holds ~99% of merge RSS, and delta_rs is bounded by its own spill
-    caps (``_merge_spill_caps``) behind ``_MERGE_GATE``, not by DuckDB's limit.
+    cgroups/containers (the original Fabric OOM). Every write, MERGE included, runs in DuckDB
+    under this one limit and spills to its ``temp_directory`` past it.
 
     Tighten-only: an explicit lower profile limit wins; no-op when the effective limit is
     unknown (leave DuckDB's default alone rather than guess)."""
@@ -544,8 +540,7 @@ def unquote_ident(name) -> str:
 
 def quote_ident(name) -> str:
     """A double-quoted SQL identifier from a possibly already-quoted, possibly padded name (see
-    :func:`unquote_ident`), with embedded quotes escaped. Accepted by both DuckDB and datafusion —
-    the one quoting shape for join keys / sort columns."""
+    :func:`unquote_ident`), with embedded quotes escaped — the one quoting shape for join keys / sort columns."""
     return '"' + unquote_ident(name).replace('"', '""') + '"'
 
 
@@ -553,9 +548,8 @@ _BARE_COLUMN = re.compile(r"[A-Za-z_]\w*")
 
 
 def quote_ident_if_needed(name) -> str:
-    """``name`` verbatim when it is a bare identifier (``[A-Za-z_]\\w*`` — delta_rs binds those as-is,
-    mixed case included), else :func:`quote_ident`. For the merge UPDATE/INSERT column maps: datafusion
-    parses an unquoted name, so a column with a space or other punctuation ("Total Amount") only
+    """``name`` verbatim when it is a bare identifier (``[A-Za-z_]\\w*``, mixed case included), else
+    :func:`quote_ident`. For the merge UPDATE/INSERT column maps: SQL parses an unquoted name, so a column with a space or other punctuation ("Total Amount") only
     binds quoted, while the plain spelling is the shape every existing caller and test expects."""
     n = str(name).strip()
     if n.startswith('"') and n.endswith('"'):
@@ -650,7 +644,7 @@ def merge_on_predicate(unique_key, predicates: Optional[List[str]] = None) -> st
     """The canonical MERGE ``ON`` predicate: ``target."k" = source."k" [AND …]`` for each join key,
     plus any extra predicates. THE one builder for both merge surfaces — :func:`merge_delta` and the
     dbt incremental plugin's clause-core path — so the two cannot drift on quoting or shape. Keys are
-    quoted (mixed case / reserved word / spaces would otherwise emit invalid datafusion SQL)."""
+    quoted (mixed case / reserved word / spaces would otherwise emit invalid SQL)."""
     keys = unique_key if isinstance(unique_key, (list, tuple)) else [unique_key]
     conditions = [f"target.{quote_ident(k)} = source.{quote_ident(k)}" for k in keys]
     if predicates:
@@ -1575,7 +1569,8 @@ def write_delta(
     existing_dt: Optional[DeltaTable] = None,
 ) -> None:
     """
-    Materialize ``data`` (a DuckDB relation / Arrow C-stream) to Delta and maintain it.
+    Materialize ``data`` (a DuckDB relation, or an Arrow / pandas object DuckDB wraps) to Delta and
+    maintain it: DuckDB writes the parquet files (``duckdb_write``), delta-rs commits them.
 
       - overwrite: write, then vacuum (safe 7-day default) + cleanup_metadata
       - append:    write, then best-effort compact/vacuum/cleanup on the byte trigger (``_maintain``)
@@ -2137,7 +2132,7 @@ def merge_delta(
 ) -> None:
     """
     Merge ``data`` into an existing Delta table on ``unique_key`` (copy-on-write: DuckDB rewrites,
-    delta_rs commits; delta_rs's own merge for the shapes :func:`cow_merge` does not cover).
+    delta_rs commits; a shape :func:`cow_merge` cannot express raises ``cow.Unsupported``).
 
     ``unique_key`` may be a single column name or a list of column names. The merge
     condition is ``target.k = source.k`` for each key, AND-ed with any extra
@@ -2156,31 +2151,20 @@ def merge_delta(
     - merge_schema=True evolves the table schema for new columns, backing
       ``on_schema_change='append_new_columns'`` / ``'sync_all_columns'``. The evolution is
       DECOUPLED from the merge (see ``merge_delta_clauses``): the new columns are added as a
-      metadata-only commit BEFORE the merge so existing rows read NULL, and the merger itself
-      always runs ``merge_schema=False`` — never letting delta_rs back-fill a new column onto a
-      matched row from the source.
-    - max_spill_size caps the merge's in-memory pool (bytes); beyond it delta_rs spills the
-      join to disk instead of OOMing. None -> default to ~60% of RAM (see _merge_spill_caps);
-      pass 0 (or any falsy non-None) to disable the cap and run unbounded.
-    - max_temp_directory_size caps the merge's ON-DISK spill (bytes). delta_rs/DataFusion otherwise
-      hard-caps it at a flat 100 GB regardless of disk size, aborting a wide merge on a terabyte disk.
-      None -> default to free space on the spill disk minus a min(20%, 8 GiB) reserve
-      (_default_merge_temp_dir_size).
+      metadata-only commit BEFORE the merge so existing rows read NULL, and the merge itself
+      never back-fills a new column onto a matched row from the source.
+    - max_spill_size / max_temp_directory_size: accepted no-ops since 0.6.0 (a warning if set).
+      DuckDB runs every MERGE under the session's pinned ``memory_limit`` and spills to its
+      ``temp_directory`` (see :func:`configure_duckdb_session`).
     - read_version (REQUIRED): pin the merge TARGET to this Delta version (the model's ``vB``).
-      delta_rs then validates OCC over ``(vB, HEAD]`` — the exact window the model's pinned read of
-      ``{{ this }}`` could not have seen — so the read and the commit share one snapshot
-      (single-snapshot MERGE semantics). None is rejected: a merge always has an existing target, so
+      The commit is fenced to it (``max_commit_retries=0``): a commit in ``(vB, HEAD]`` — the exact
+      window the model's pinned read of ``{{ this }}`` could not have seen — fails it, so the read
+      and the commit share one snapshot (single-snapshot MERGE semantics). None is rejected: a merge always has an existing target, so
       the caller always read a version; merging against HEAD instead would reopen the read->write
       gap. NOTE: only the merge target is pinned; the post-merge maintenance below always reopens a
       fresh HEAD and must NEVER receive this version.
-    - streamed_exec: delta_rs's flag for how it reads the source. Its default (True) STREAMS the
-      source and so cannot compute source statistics, which means it cannot derive an early
-      pruning predicate — it scans the *whole* target. We default it to False: collect the source
-      so delta_rs uses its min/max to prune target files to the ones the source can actually
-      touch. That's the right trade for the incremental pattern (small source, large target):
-      collecting a small delta is cheap and the prune avoids a full-target scan. For a merge whose
-      *source* is itself huge, pass streamed_exec=True (``merge_streamed_exec``) so it isn't
-      materialized — at the cost of no pruning.
+    - streamed_exec (``merge_streamed_exec``): no longer changes how the merge runs (DuckDB runs
+      every MERGE); True only skips the source-uniqueness check of :func:`_merge_cardinality_guard`.
     - source_materialized: tell the merge that ``data`` reads a table the caller already
       materialized (the dbt plugin's temp-table staging), i.e. probing it is cheap and stable.
       Enables the empty-source short-circuit in ``merge_delta_clauses``: a zero-row source with no
@@ -2202,7 +2186,7 @@ def merge_delta(
 
     # Build the fixed clause shape this convenience wrapper has always produced, then hand it to the
     # ordered clause-core. dbt merge_update_condition / merge_insert_condition gate which matched rows
-    # update and which unmatched rows insert; delta_rs expresses these as per-clause predicates
+    # update and which unmatched rows insert, expressed as per-clause predicates
     # (referencing target/source — the caller has already rewritten DBT_INTERNAL_DEST/SOURCE).
     clauses: List[dict] = []
     if insert_only:
@@ -2210,8 +2194,8 @@ def merge_delta(
                         "predicate": insert_condition})
     else:
         if update_columns:
-            # Quoted when needed: datafusion parses an unquoted name, so a column with a space
-            # ("Total Amount") fails with "No field named source.Total"; a bare identifier stays
+            # Quoted when needed: SQL parses an unquoted name, so a column with a space
+            # ("Total Amount") fails to bind unquoted; a bare identifier stays
             # verbatim (the shape every caller and the clause tests expect).
             clauses.append({"clause": "matched", "action": "update",
                             "updates": {quote_ident_if_needed(c): f"source.{quote_ident_if_needed(c)}"
@@ -2246,7 +2230,7 @@ def merge_delta(
         storage_options=storage_options,
         cur=cur,
         # Only consulted when the clause list turns out to be insert-only and gets diverted to the
-        # append path (see merge_delta_clauses); a delta_rs merge writes into the existing layout.
+        # append path (see merge_delta_clauses); a copy-on-write merge keeps the existing layout.
         partition_by=partition_by,
         sort_by=sort_by,
         row_group_rows=row_group_rows,
@@ -2291,9 +2275,9 @@ def assert_source_unique(data, keys: List[str]) -> None:
     """Raise unless ``data`` (a DuckDB relation) holds at most one row per ``keys`` tuple.
 
     THE keyed-merge cardinality rule, shared by every path that resolves a source row against a
-    target row by key: delta_rs's merge (via :func:`_merge_cardinality_guard`) and the DuckDB
-    insert-only anti-join. Spark/Snowflake/BigQuery raise on a duplicate-key source; delta_rs
-    silently produces duplicate rows, so duckrun fails loud instead. One implementation so the
+    target row by key: the copy-on-write merge (via :func:`_merge_cardinality_guard`) and the DuckDB
+    insert-only anti-join. Spark/Snowflake/BigQuery raise on a duplicate-key source, and duckrun
+    fails loud the same way, before anything is written. One implementation so the
     query and the message cannot drift between the two paths.
 
     Best-effort on the probe itself: if the guard query cannot run, warn and proceed rather than
@@ -2317,8 +2301,8 @@ def assert_source_unique(data, keys: List[str]) -> None:
     raise ValueError(
         f"MERGE source is not unique on the join key ({', '.join(keys)}): "
         f"{dup[-1]} rows for {keyval}. A keyed merge/insert cannot resolve duplicate "
-        f"source keys — Spark, Snowflake and BigQuery raise the same error, and delta_rs "
-        f"would silently produce duplicate rows. Deduplicate the source, e.g. "
+        f"source keys — Spark, Snowflake and BigQuery raise the same error. "
+        f"Deduplicate the source, e.g. "
         f"qualify row_number() over (partition by {keycols} order by <tiebreak>) = 1."
     )
 
@@ -2327,9 +2311,9 @@ def _merge_cardinality_guard(data, predicate: str, clauses: List[dict], streamed
     """Cardinality guard — applied to EVERY merge path (the dbt materialization and the conn.sql
     MERGE INTO handler all land here), so a keyed upsert behaves identically across them. A
     keyed merge/insert cannot resolve two source rows for one target row: Spark/Snowflake/BigQuery
-    raise, but delta_rs silently produces duplicate rows. So when the merge has an update/insert
+    raise, and so does duckrun. So when the merge has an update/insert
     clause keyed on an equality predicate, require the source to be unique on that key. Skipped when
-    streamed_exec is set (the caller has a huge source it explicitly does NOT want collected) or when
+    streamed_exec is set (``merge_streamed_exec``: the caller opts out of the check) or when
     the predicate isn't a plain AND-of-equalities (OR / non-equality / by-source-only — no key to check)."""
     has_upsert = any(
         c.get("clause") in ("matched", "not_matched")
@@ -2343,9 +2327,8 @@ def _merge_cardinality_guard(data, predicate: str, clauses: List[dict], streamed
 
 class AntiJoinUnsupported(Exception):
     """The insert-only anti-join could not be expressed in DuckDB for this merge — the caller should
-    fall through to delta_rs. Raised only for a bind/parse failure of the generated SQL (a MERGE ``ON``
-    predicate is DataFusion SQL, and a caller may legitimately use something DuckDB doesn't accept),
-    never after anything has been committed."""
+    fall through to :func:`cow_merge`. Raised only for a bind/parse failure of the generated SQL
+    (the rewritten ``ON`` predicate or insert condition), never after anything has been committed."""
 
 
 def _sql_literal(v):
@@ -2372,7 +2355,7 @@ def _sql_literal(v):
 
 def _distinct_literals(cur, source_name, q, col):
     """The source's DISTINCT non-null values of ``q`` as SQL literals, or None when there are too many
-    (``_PART_PRUNE_MAX``, the same cap the delta_rs merge hint uses) or any value has no literal
+    (``_PART_PRUNE_MAX``) or any value has no literal
     rendering we trust."""
     try:
         rows = cur.sql(
@@ -2412,10 +2395,8 @@ def probe_filters(cur, source_name, partition_by, join_keys) -> List[str]:
     * a PARTITION column with few enough distinct source values → ``"p" IN (v1, v2, …)``, the exact
       set, so the reader skips whole partition directories;
     * otherwise → ``"k" >= lo AND "k" <= hi`` from the source's min/max, so the reader skips files
-      whose Delta stats put them outside the batch's key range. This is the same early filter
-      delta_rs's merge derives from source statistics — the reason a delta_rs merge of a contiguous
-      batch can be fast — reproduced here so the DuckDB probe is not left scanning the whole key
-      column.
+      whose Delta stats put them outside the batch's key range, so the probe is not left scanning
+      the whole key column.
 
     Applied directly on the ``delta_scan`` inside the probe's derived table (hence unqualified — no
     alias is bound there yet), which is where the reader can push them down.
@@ -2451,10 +2432,10 @@ def probe_filters(cur, source_name, partition_by, join_keys) -> List[str]:
 
 
 def resolve_do_nothing(clauses: List[dict]) -> List[dict]:
-    """Fold ``DO NOTHING`` clauses into the delta_rs surface, which has no skip action.
+    """Fold ``DO NOTHING`` clauses away: the clause-dict surface has no skip action.
 
     A DO NOTHING clause's only observable effect is first-match-wins: for rows of its kind matching its
-    predicate it does nothing AND stops any LATER clause of the SAME kind from firing on them. delta_rs
+    predicate it does nothing AND stops any LATER clause of the SAME kind from firing on them. A MERGE
     already does nothing when no clause matches, so we drop the DO NOTHING clause and push its predicate
     as a ``(<pred>) IS NOT TRUE`` guard onto every later same-kind clause — an unconditional DO NOTHING
     claims all such rows, so those later clauses are dropped outright. Same row outcome, no skip action.
@@ -2519,14 +2500,12 @@ def insert_delta(
     ways depending on how it was written.
 
     Insert-only never removes a row, so no target file is rewritten and the Delta commit carries
-    ``add`` actions only. delta_rs's MERGE produces the same table, but plans a join against the whole
-    pinned target: its cost scales with the target's partition span rather than the batch, and its
-    join state is not fully spillable — the shape that gets a run OOM-killed on a large fact table.
-    DuckDB's anti-join reads only the columns the predicate touches (parquet projection pushdown),
+    ``add`` actions only. A full MERGE produces the same table, but joins against the whole pinned
+    target. DuckDB's anti-join reads only the columns the predicate touches (parquet projection pushdown),
     prunes files via :func:`probe_filters`, and spills to disk when it must.
 
-    ``predicate`` is the merge ON condition in delta_rs form (``target.``/``source.`` aliases); it is
-    rewritten onto the ``t``/``s`` aliases the anti-join uses. Semantics match delta_rs exactly: a
+    ``predicate`` is the merge ON condition in clause-dict form (``target.``/``source.`` aliases); it is
+    rewritten onto the ``t``/``s`` aliases the anti-join uses. Semantics match MERGE exactly: a
     source row is unmatched when no target row satisfies the predicate, which is what ``NOT EXISTS``
     over the same condition expresses — including NULL keys, where ``t.k = s.k`` is NULL (not TRUE)
     so the row is inserted, as SQL ``IN`` does.
@@ -2540,7 +2519,7 @@ def insert_delta(
     way the overwrite path streams its staged view (issue #82).
 
     Raises :class:`AntiJoinUnsupported` if the generated SQL will not bind (nothing has been committed
-    at that point), so the caller can fall through to delta_rs.
+    at that point), so the caller can fall through to :func:`cow_merge`.
     """
     from . import sqlscan  # local: sqlscan imports nothing from engine, but keep the module leaf-clean
 
@@ -2570,8 +2549,8 @@ def insert_delta(
     where_t = (" WHERE " + " AND ".join(probe)) if probe else ""
     outer = ""
     if insert_condition:
-        # `IS TRUE`, not bare truthiness: a NULL clause predicate must not insert, matching delta_rs's
-        # filter semantics.
+        # `IS TRUE`, not bare truthiness: a NULL clause predicate must not insert, matching MERGE's
+        # clause semantics.
         outer = f" AND ({_to_probe(insert_condition)}) IS TRUE"
 
     body = (f"SELECT {proj} FROM {source_name} s WHERE NOT EXISTS ("
@@ -2582,14 +2561,14 @@ def insert_delta(
         # surfaces only on fetch), so this try is bind/parse only — exactly the fallback's contract.
         rel = cur.sql(body)
     except Exception as e:
-        # A bind/parse failure means the ON predicate (or the insert condition) is DataFusion SQL that
-        # DuckDB will not take. Nothing has been committed — let the caller run delta_rs instead.
+        # A bind/parse failure means the rewritten ON predicate (or the insert condition) will not bind
+        # here. Nothing has been committed — let the caller run cow_merge instead.
         raise AntiJoinUnsupported(str(e)) from e
     # Emptiness probe BEFORE the write: delta_rs commits an empty append (the version moves, with zero
     # add actions), and "a batch that adds nothing writes no commit" is the documented contract. LIMIT 1
     # builds the probe-filtered target side once and stops at the first unmatched source row. Outside
-    # the try on purpose: a RUNTIME error here fails loud rather than falling back — it would fail on
-    # delta_rs too, and once the stream below starts nothing can fall back anyway.
+    # the try on purpose: a RUNTIME error here fails loud rather than falling back — it would fail in
+    # the MERGE too, and once the stream below starts nothing can fall back anyway.
     if not rel.limit(1).fetchall():
         return  # nothing new — no commit, the version stays put
     order = ""
@@ -2620,8 +2599,8 @@ def insert_delta(
 
 def _merge_evolve_schema(path, data, storage_options, read_version: int, merge_schema: bool,
                          existing_columns: Optional[List[str]] = None) -> int:
-    """Schema evolution, DECOUPLED from the merge (never pass merge_schema to the merger): delta_rs,
-    evolving mid-merge, back-fills a newly added column onto matched rows from the source — which is
+    """Schema evolution, DECOUPLED from the merge (never pass merge_schema to the merger): a merger
+    evolving mid-merge (delta_rs's did) back-fills a newly added column onto matched rows from the source — which is
     wrong for a narrow matched-update (a snapshot's close-row updates ONLY dbt_valid_to, so the new
     column must read NULL on the already-closed version, not the current source value). Instead, when
     new columns are present, add them as a metadata-only commit FIRST — existing rows (including every
@@ -3006,42 +2985,34 @@ def _merge_clauses(
     timestamp_ntz: Optional[bool] = None,
     existing_dt: Optional[DeltaTable] = None,
 ) -> None:
-    """Run a MERGE described by an ORDERED list of clause dicts — the full delta-rs ``TableMerger``
-    surface. Each clause is ``{"clause": "matched"|"not_matched"|"not_matched_by_source",
+    """Run a MERGE described by an ORDERED list of clause dicts (spelled like delta-rs's
+    ``TableMerger`` clauses; DuckDB executes them). Each clause is
+    ``{"clause": "matched"|"not_matched"|"not_matched_by_source",
     "action": "update"|"update_all"|"delete"|"insert"|"insert_all", "predicate": str|None,
-    "updates": {col: expr}|None, "except_cols": [..]|None}`` and is applied in order (delta-rs
-    evaluates them top-to-bottom). ``predicate`` is the full ON condition, referencing the literal
+    "updates": {col: expr}|None, "except_cols": [..]|None}`` and is applied in order (first
+    match wins, top-to-bottom). ``predicate`` is the full ON condition, referencing the literal
     ``target``/``source`` aliases.
 
     This is the shared core for every merge path: ``merge_delta`` (dbt incremental — builds a fixed
     clause list) and the ``conn.sql`` / raw-SQL ``MERGE INTO`` handler. The
-    spill cap, target pruning, the REQUIRED ``read_version`` snapshot pin (OCC over (vB, HEAD]), and
-    the post-merge maintenance are identical for every clause shape, so the single-snapshot and
-    concurrency-safety guarantees hold for all of them. See ``merge_delta`` for the parameter
-    semantics (spill / streamed_exec / read_version / maintenance).
+    REQUIRED ``read_version`` snapshot pin (OCC over (vB, HEAD]) and the post-merge maintenance are
+    identical for every clause shape, so the single-snapshot and concurrency-safety guarantees hold
+    for all of them. See ``merge_delta`` for the parameter semantics (streamed_exec / read_version /
+    maintenance).
 
     THE ROUTING SEAM. An insert-only merge (exactly one unconditional-shape
     ``WHEN NOT MATCHED THEN INSERT *``) removes no row, so it is diverted to :func:`insert_delta` —
-    a DuckDB anti-join committed as a plain append, which neither rewrites a file nor builds delta_rs's
-    join state. The decision lives HERE, not in a caller, because every surface that can express the
+    a DuckDB anti-join committed as a plain append, which rewrites no file. The decision lives HERE, not in a caller, because every surface that can express the
     operation funnels through this function: a dbt ``incremental_strategy='insert'`` model and a raw
     ``MERGE INTO … WHEN NOT MATCHED THEN INSERT *`` must not execute two different ways.
 
     Every other shape takes :func:`cow_merge` (DuckDB rewrites the touched files, delta_rs commits
-    the add/remove actions); delta_rs's own merge — and the spill caps, the merge gate and the
-    partition pruning below — run only for the table shapes and statements it refuses (see
-    ``cow.unsupported_reason``).
+    the add/remove actions); a table shape or statement it cannot express raises
+    ``cow.Unsupported`` before anything is written (see ``cow.unsupported_reason``).
 
-    It falls through from the anti-join when the anti-join cannot apply:
-      * any other clause shape (matched update/delete, by-source, partial ``except_cols`` insert);
-      * ``streamed_exec=True`` — an explicit request for delta_rs's streaming source handling (and the
-        shape where the cardinality guard is skipped), so it is also the documented way to force the
-        delta_rs path;
-      * no ``cur`` or a non-DuckDB ``data`` (e.g. a pyarrow Table) — the anti-join needs a DuckDB
-        relation and a cursor to build it;
-      * the generated SQL will not bind (``AntiJoinUnsupported``): a MERGE ``ON`` predicate is
-        DataFusion SQL and may use something DuckDB does not accept. Nothing is committed before that
-        point, so falling through is safe."""
+    An insert-only merge also falls through to :func:`cow_merge` when the anti-join's generated SQL
+    will not bind (``AntiJoinUnsupported``). Nothing is committed before that point, so falling
+    through is safe."""
     # A merge always has an existing target (a brand-new table is created, never merged into), so
     # the caller (the dbt materialization / conn.sql MERGE INTO) always pins the version it read.
     # read_version=None would silently merge against HEAD and reopen the read->write gap — refuse it.
@@ -3053,7 +3024,7 @@ def _merge_clauses(
     if not clauses:
         raise ValueError("merge has no clauses")
 
-    # DO NOTHING has no delta_rs skip action — fold it into IS-NOT-TRUE guards on later same-kind
+    # DO NOTHING has no clause-dict action — fold it into IS-NOT-TRUE guards on later same-kind
     # clauses (see resolve_do_nothing). Done HERE so raw SQL and dbt's merge_clauses resolve
     # identically, and BEFORE the cardinality guard so the guard reflects the clauses that will
     # actually run. A merge whose every clause is DO NOTHING folds to nothing: a no-op statement (the
@@ -3077,10 +3048,8 @@ def _merge_clauses(
                                              merge_schema, existing_columns=existing_columns)
 
     # Empty-source short-circuit (issue #61): a merge whose source has no rows touches no target
-    # row, so skip the whole merge machinery — the target open + version pin, delta_rs's source
-    # collection and join build, the merge gate, and the post-merge maintenance. (delta_rs itself
-    # declines to COMMIT an empty merge, but only after paying all of that — remote round-trips an
-    # unchanged snapshot re-run pays for nothing.) Only when the caller MATERIALIZED the source
+    # row, so skip the whole merge machinery — the target open + version pin, the MERGE itself, and the
+    # post-merge maintenance (remote round-trips an unchanged snapshot re-run pays for nothing). Only when the caller MATERIALIZED the source
     # (``source_materialized`` — the dbt plugin's temp-table staging): probing it is then one
     # LIMIT 1 off a local table, and the answer describes the same rows the merger would collect.
     # A lazy source is never probed — the probe could cost a full model evaluation, and a
