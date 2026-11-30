@@ -55,8 +55,7 @@ def expand_onelake_shorthand(path: Optional[str]) -> Optional[str]:
     meaning:
 
     * the item segment carries a Fabric item suffix — ``ws/sales.Lakehouse``, ``ws/ref.Warehouse``;
-    * both segments are GUIDs — ``<ws-guid>/<item-guid>`` (the form we recommend on OneLake anyway,
-      since friendly names can trip delta_scan — duckdb-delta#307).
+    * both segments are GUIDs — ``<ws-guid>/<item-guid>``.
 
     Segments after the item are kept as-is under ``…/Tables``, so ``ws/lh.Lakehouse/dbo`` and
     ``ws/lh.Lakehouse/Tables/dbo`` are the same thing. Spell ``Files`` explicitly
@@ -304,7 +303,7 @@ def list_files(dir_url: str, storage_options) -> List[str]:
 def has_delta_log(table_url: str, storage_options) -> bool:
     """True if the directory at ``table_url`` contains a ``_delta_log`` — i.e. it really IS a Delta
     table. Discovery uses this to tell a non-Delta directory (skip it, don't error) from a genuine
-    table that merely fails to read (fail loud — the delta-kernel #307 case). Same REST mechanism as
+    table that merely fails to read (fail loud). Same REST mechanism as
     :func:`list_delta_tables`, so a table found via REST is always confirmable via REST."""
     token = bearer_token(storage_options)
     if not token:

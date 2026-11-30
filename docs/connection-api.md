@@ -34,7 +34,7 @@ duckrun.connect("ws/lh.Lakehouse/dbo")                # …/Tables/dbo  (catalog
 duckrun.connect("<workspace-guid>/<lakehouse-guid>")  # catalog "data" (pass name= to rename)
 ```
 
-Only two shapes are shorthand: an item with a `.Lakehouse` / `.Warehouse` suffix, or a workspace-GUID/item-GUID pair; a suffix-less `ws/lh` stays an ordinary local path. Spell `Files` to address the file side (`ws/lh.Lakehouse/Files/raw`); `Tables` is the default. `conn.attach()` and the dbt profile's `root_path` take the same shorthand. Prefer the GUID form on OneLake: friendly names can trip a `delta_scan` bug (duckdb-delta#307).
+Only two shapes are shorthand: an item with a `.Lakehouse` / `.Warehouse` suffix, or a workspace-GUID/item-GUID pair; a suffix-less `ws/lh` stays an ordinary local path. Spell `Files` to address the file side (`ws/lh.Lakehouse/Files/raw`); `Tables` is the default. `conn.attach()` and the dbt profile's `root_path` take the same shorthand.
 
 ## It's just DuckDB SQL
 

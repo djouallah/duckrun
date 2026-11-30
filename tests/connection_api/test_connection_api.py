@@ -653,10 +653,9 @@ def wh(tmp_path):
 
 def test_unreadable_table_error_drops_generated_sql(wh):
     # A folder discovered as a table whose delta_scan fails (here a _delta_log with a non-commit
-    # json -> "No files in log segment", the same failure mode as the OneLake delta-kernel bug)
-    # must surface the REAL engine error and the table location — but NOT echo the internal
-    # `CREATE OR REPLACE VIEW ... delta_scan(...)` statement duckrun generated. Regression for
-    # the confusing connect() traceback (duckdb-delta#307).
+    # json -> "No files in log segment") must surface the REAL engine error and the table
+    # location — but NOT echo the internal `CREATE OR REPLACE VIEW ... delta_scan(...)` statement
+    # duckrun generated.
     import os
     broken_log = os.path.join(wh, "dbo", "broken", "_delta_log")
     os.makedirs(broken_log, exist_ok=True)
@@ -670,19 +669,6 @@ def test_unreadable_table_error_drops_generated_sql(wh):
     assert ("log segment" in msg or "IO Error" in msg)  # real engine signal kept
     assert "CREATE OR REPLACE VIEW" not in msg       # generated-SQL echo gone
 
-
-def test_onelake_guid_hint():
-    from duckrun.session import _onelake_guid_hint
-
-    friendly = "abfss://tpch@onelake.dfs.fabric.microsoft.com/duckrun.Lakehouse/Tables"
-    hint = _onelake_guid_hint(friendly)
-    assert hint is not None
-    assert "duckdb-delta#307" in hint and "GUID" in hint
-
-    guid = ("abfss://11111111-1111-1111-1111-111111111111@onelake.dfs.fabric.microsoft.com/"
-            "22222222-2222-2222-2222-222222222222/Tables")
-    assert _onelake_guid_hint(guid) is None           # already GUIDs -> no nag
-    assert _onelake_guid_hint("./wh") is None          # non-abfss -> no hint
 
 
 def test_onelake_shorthand_expansion():

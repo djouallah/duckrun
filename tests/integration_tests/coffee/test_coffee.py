@@ -333,10 +333,8 @@ def test_onelake_shorthand_connect_reaches_same_lakehouse():
 
 
 # A friendly-name abfss path (workspace/lakehouse names instead of GUIDs) over the SAME lakehouse.
-# OneLake's delta_scan can't enumerate a valid table's _delta_log via friendly names
-# (duckdb-delta#307); GUID paths read fine. This is the live gate for the connect() error hygiene:
-# when delta_scan fails, the message must keep the real engine error but NOT echo the internal
-# `CREATE OR REPLACE VIEW ... delta_scan(...)` SQL, and must carry the GUID workaround hint.
+# OneLake used to fail delta_scan on friendly names (duckdb-delta#307, a OneLake bug fixed in
+# June 2026), so this is the live gate that both forms of the path reach the same tables.
 WAREHOUSE_PATH_FRIENDLY = os.environ.get("WAREHOUSE_PATH_FRIENDLY")
 
 
@@ -344,19 +342,18 @@ WAREHOUSE_PATH_FRIENDLY = os.environ.get("WAREHOUSE_PATH_FRIENDLY")
     not (WAREHOUSE_PATH_FRIENDLY and WAREHOUSE_PATH_FRIENDLY.startswith("abfss://") and ONELAKE_TOKEN),
     reason="friendly-name OneLake path not configured (set WAREHOUSE_PATH_FRIENDLY=abfss://<name>@…/<name>.Lakehouse/Tables)",
 )
-def test_onelake_friendly_name_connect_error_is_clean():
-    """Connect over a friendly-name OneLake path (no schema → discover every table). Either it
-    connects (upstream fixed / nothing unreadable) or it fails with the duckrun-shaped error —
-    in which case the message must NOT leak the generated CREATE VIEW SQL and MUST point at the
-    GUID workaround. Locks the fix end-to-end on live OneLake, which the GUID-only jobs can't."""
-    try:
-        conn = duckrun.connect(WAREHOUSE_PATH_FRIENDLY, storage_options={"bearer_token": ONELAKE_TOKEN})
-    except RuntimeError as exc:
-        msg = str(exc)
-        print(f"\nfriendly-name connect failed as expected (delta-kernel #307):\n{msg}", flush=True)
-        assert "CREATE OR REPLACE VIEW" not in msg, "internal delta_scan SQL must not leak into the error"
-        assert "duckdb-delta#307" in msg, "the GUID workaround hint must be present"
-        assert "log segment" in msg or "IO Error" in msg, "the real engine error must be preserved"
-        return
-    tables = [r[0] for r in conn.sql("SHOW TABLES").fetchall()]
-    print(f"\nfriendly-name connect succeeded — discovered: {tables}", flush=True)
+def test_onelake_friendly_name_connect_reaches_same_lakehouse():
+    """Connecting by workspace/lakehouse NAMES reads the same tables, with the same row counts, as
+    the GUID path."""
+    so = {"bearer_token": ONELAKE_TOKEN}
+    guid = duckrun.connect(WAREHOUSE_PATH, storage_options=so, schema=ONELAKE_SCHEMA)
+    named = duckrun.connect(WAREHOUSE_PATH_FRIENDLY, storage_options=so, schema=ONELAKE_SCHEMA)
+    tables = sorted(r[0] for r in guid.sql("SHOW TABLES").fetchall())
+    assert tables
+    assert sorted(r[0] for r in named.sql("SHOW TABLES").fetchall()) == tables
+    for t in tables:
+        assert named.sql(f'select count(*) from "{t}"').fetchall() == \
+               guid.sql(f'select count(*) from "{t}"').fetchall(), t
+    print(f"\nfriendly-name connect reads the same {len(tables)} tables", flush=True)
+    for c in (guid, named):
+        c.close()

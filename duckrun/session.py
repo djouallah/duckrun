@@ -302,28 +302,6 @@ def _strip_query_context(msg: str) -> str:
 _GUID = remote._GUID
 
 
-def _onelake_guid_hint(root_path: str) -> Optional[str]:
-    """Workaround note for the OneLake ``delta_scan`` bug, shown only when a friendly-name
-    ``abfss://`` path is involved. OneLake's delta_scan can fail to enumerate a valid table's
-    ``_delta_log`` when the path uses friendly workspace/lakehouse names (duckdb-delta#307); the
-    GUID form reads fine. Returns ``None`` for non-abfss paths or paths already using GUIDs (no
-    point nagging those)."""
-    if not remote.is_abfss(root_path):
-        return None
-    workspace, _host, path = remote._parse_abfss(root_path)
-    lakehouse = path.split("/", 1)[0] if path else ""
-    if lakehouse.lower().endswith(".lakehouse"):
-        lakehouse = lakehouse[: -len(".Lakehouse")]
-    if _GUID.match(workspace) and _GUID.match(lakehouse):
-        return None
-    return (
-        "OneLake's delta_scan can fail to read a valid table's _delta_log when the abfss path uses "
-        "friendly names — a known upstream issue (duckdb-delta#307). Until it's fixed, use the "
-        "workspace and lakehouse GUIDs, e.g. "
-        "abfss://<workspace-guid>@onelake.dfs.fabric.microsoft.com/<lakehouse-guid>/Tables"
-    )
-
-
 # The OneLake `<workspace>/<item>` shorthand expander lives in ``remote`` (next to the other abfss
 # parsing) so this session and the dbt adapter's root_path resolve it identically.
 _expand_onelake_shorthand = remote.expand_onelake_shorthand
@@ -829,16 +807,13 @@ class DuckSession:
             # delta_scan failed. On abfss, discovery lists directory NAMES (it can't cheaply tell a
             # Delta table from a plain folder), so a dir with no `_delta_log` is simply not a table —
             # skip it silently rather than aborting the whole connect. But a dir that HAS a `_delta_log`
-            # and still won't read is a real failure (e.g. the delta-kernel #307 friendly-name bug) →
-            # fail loud, keeping the engine error but dropping DuckDB's echo of the CREATE VIEW we
+            # and still won't read is a real failure → fail loud, keeping the engine error but dropping DuckDB's echo of the CREATE VIEW we
             # generated (`from None` so the noisy SQL echo doesn't reappear in tracebacks).
             if remote.is_abfss(entry.root_path) and not remote.has_delta_log(path, entry.storage_options):
                 return False
-            hint = _onelake_guid_hint(entry.root_path)
             raise RuntimeError(
                 f"duckrun: could not read Delta table {catalog}.{schema}.{table} at '{path}':\n"
                 f"{_strip_query_context(str(exc))}"
-                + (f"\n\n{hint}" if hint else "")
             ) from None
 
     def _use(self, catalog: str, schema: Optional[str]):
