@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.6.4]
 
 ### Fixed
 - **A table with deletion vectors takes every MERGE / UPDATE / DELETE / REPLACE WHERE.** A rewrite
@@ -11,6 +11,9 @@ All notable changes to this project will be documented in this file.
   first, rows unchanged, in a commit of their own (`duckrun.operation` = `REWRITE DELETION VECTORS
   (...)`), and the statement then runs as usual on the version that left. duckrun still never writes
   a deletion vector. Temporary: `dv_fallback.py` goes once the commit API can do it.
+- **A failed read on a friendly-name OneLake path no longer tells you to switch to GUIDs.** The
+  OneLake bug behind that advice (duckdb-delta#307) was fixed in June 2026; names and GUIDs read
+  the same tables.
 
 ## [0.6.3]
 
