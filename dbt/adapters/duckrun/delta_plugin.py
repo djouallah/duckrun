@@ -637,8 +637,7 @@ class Plugin(BasePlugin):
         evolve_schema, existing_cols = self._resolve_schema_change(
             on_schema_change, path, data, storage_options
         )
-        # merge_streamed_exec: no longer changes how the merge runs; true only skips the
-        # source-uniqueness check (engine._merge_cardinality_guard).
+        # merge_streamed_exec: no effect since 0.6.0; forwarded so the engine warns about it.
         sx = cfg.get("merge_streamed_exec")
         # merge_clauses / merge_update_set_expressions need the full ordered clause list
         # (matched-delete, multiple matched clauses, custom SET expressions) — divert to the

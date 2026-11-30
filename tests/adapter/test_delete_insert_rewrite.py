@@ -225,6 +225,29 @@ def test_insert_duplicate_source_keys_raise(cur, tmp_path):
     assert "not unique on the join key" in str(exc.value)
 
 
+def test_by_source_merge_duplicate_source_keys_raise(cur, tmp_path):
+    """A MERGE with WHEN NOT MATCHED BY SOURCE used to skip the duplicate-key check (the raw-SQL
+    handler passed streamed_exec=True). It must raise like every other keyed upsert, even when the
+    caller still passes the no-op streamed_exec knob, and leave the table untouched."""
+    path = (tmp_path / "t").as_posix()
+    for ids in (["1", "2"], ["3", "4"]):
+        write_deltalake(path, pa.table({"id": ids, "region": ["n", "s"], "amount": [10.0, 20.0]}),
+                        mode="append")
+    v = DeltaTable(path).version()
+    src = cur.sql("select * from (values ('1','n',11.0),('1','n',12.0),('5','e',50.0)) v(id, region, amount)")
+    clauses = [
+        {"clause": "matched", "action": "update_all", "predicate": None},
+        {"clause": "not_matched", "action": "insert_all", "predicate": None},
+        {"clause": "not_matched_by_source", "action": "delete", "predicate": None},
+    ]
+    with pytest.raises(ValueError) as exc:
+        engine.merge_delta_clauses(path, src, "target.id = source.id", clauses, cur=cur,
+                                   read_version=v, streamed_exec=True)
+    assert "not unique on the join key" in str(exc.value)
+    assert DeltaTable(path).version() == v
+    assert _read(path).num_rows == 4
+
+
 def test_insert_column_mismatch_raises(cur, tmp_path):
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1"], "a": ["x"]}))
@@ -431,8 +454,7 @@ def test_insert_strategy_routes_to_the_duckdb_append(tmp_path, monkeypatch, cfg_
 def test_insert_strategy_forwards_the_merge_overrides(tmp_path, monkeypatch):
     """incremental_strategy='insert' forwards merge_max_spill_size / merge_max_temp_directory_size /
     merge_streamed_exec to engine.merge_delta, so they behave as on the merge spelling: the spill
-    knobs are no-ops that warn (DuckDB runs every MERGE since 0.6.0), and streamed_exec skips the
-    source-uniqueness check. They used to be silently dropped on this path."""
+    knobs and streamed_exec are no-ops that warn (DuckDB runs every MERGE since 0.6.0). They used to be silently dropped on this path."""
     path = (tmp_path / "t").as_posix()
     write_deltalake(path, pa.table({"id": ["1"], "a": ["x"]}))
     con = duckdb.connect()

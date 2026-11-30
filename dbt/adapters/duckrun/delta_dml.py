@@ -2144,9 +2144,6 @@ class _DeltaDML:
         # a subquery with a column-renaming alias (`(values …) t(id, name)`) all work — the engine
         # binds the relation as `source` regardless of the SQL alias.
         source = self.cursor.sql(f"select * from {source_part.strip()}")
-        # A WHEN NOT MATCHED BY SOURCE merge passes streamed_exec=True, which now only skips the
-        # source-uniqueness check (engine._merge_cardinality_guard); DuckDB runs the MERGE either way.
-        by_source = any(c.get("clause") == "not_matched_by_source" for c in clauses)
         engine.merge_delta_clauses(
             loc,
             source,
@@ -2154,7 +2151,6 @@ class _DeltaDML:
             clauses,
             # Pin the target to the version read at statement start (single statement).
             read_version=self._vB(loc),
-            streamed_exec=by_source,
             storage_options=self.so,
             cur=self.cursor,
         )

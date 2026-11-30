@@ -12,6 +12,7 @@ import threading
 import time
 
 import duckdb
+import pytest
 import pyarrow as pa
 
 from deltalake import DeltaTable
@@ -298,18 +299,16 @@ def test_merge_skips_compaction_below_the_byte_trigger(tmp_path, monkeypatch):
 
 # ----------------------------------------------- maintenance gates (non-fatal / vacuum / cleanup)
 
-class _FakeOptimize:
-    def compact(self, **kwargs):
-        raise CommitFailedError("simulated concurrent commit won the compaction race")
-
-
 class _MaintDT:
     """Minimal stand-in for a DeltaTable in the _maintain gate tests."""
-    optimize = _FakeOptimize()
 
     def __init__(self, history=None, version=0):
         self._history = history or []
         self._version = version
+        self.vacuumed = False
+
+    def vacuum(self, dry_run=True):
+        self.vacuumed = True
 
     def history(self, limit=None):
         return self._history
@@ -324,13 +323,38 @@ class _MaintDT:
 
 def test_maintain_is_non_fatal_when_compaction_loses_the_race(monkeypatch):
     """The data already committed before _maintain runs, so a compaction that loses an OCC race
-    must be swallowed (logged, not raised) — otherwise dbt fails a model whose data succeeded."""
+    must be swallowed (logged, not raised) — otherwise dbt fails a model whose data succeeded. The
+    lost race must be the compaction's own CommitFailedError, and the vacuum after it is skipped."""
+    dt = _MaintDT()
+    calls = []
+
+    def lose_the_race(cur, path, **kw):
+        calls.append(path)
+        raise CommitFailedError("a concurrent writer committed first")
+
     monkeypatch.setattr(engine, "compaction_debt", _debt(8, 2 * engine._TARGET_FILE_SIZE))
-    monkeypatch.setattr(engine, "_delta_table", lambda path, so: _MaintDT())
-    # Must NOT raise, whatever the compaction raises against the stand-in table (_maintain swallows
-    # every post-commit error). A real (non-None) cursor is required for _maintain to proceed past
-    # the no-cursor guard to the compaction.
+    monkeypatch.setattr(engine, "_delta_table", lambda path, so: dt)
+    monkeypatch.setattr(engine, "compact", lose_the_race)
+    # A real (non-None) cursor is required for _maintain to proceed past the no-cursor guard.
     engine._maintain(duckdb.connect(), "some/path", storage_options=None)
+    assert calls == ["some/path"]  # the compaction really ran and really lost
+    assert dt.vacuumed is False
+
+
+def test_maintenance_policy_swallows_only_a_lost_race():
+    """run_maintenance swallows the lost-race CommitFailedError and nothing else."""
+    policy = engine._policy()
+
+    def lose():
+        raise CommitFailedError("lost")
+
+    policy.run_maintenance(lose, lambda: None, should=True)
+
+    def broken():
+        raise RuntimeError("real fault")
+
+    with pytest.raises(RuntimeError):
+        policy.run_maintenance(broken, lambda: None, should=True)
 
 
 # The post-write vacuum gate is now split: _last_vacuum_age_s(dt) reads the history age, and the

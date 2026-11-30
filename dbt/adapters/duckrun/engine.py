@@ -2163,8 +2163,8 @@ def merge_delta(
       the caller always read a version; merging against HEAD instead would reopen the read->write
       gap. NOTE: only the merge target is pinned; the post-merge maintenance below always reopens a
       fresh HEAD and must NEVER receive this version.
-    - streamed_exec (``merge_streamed_exec``): no longer changes how the merge runs (DuckDB runs
-      every MERGE); True only skips the source-uniqueness check of :func:`_merge_cardinality_guard`.
+    - streamed_exec (``merge_streamed_exec``): no effect since 0.6.0 (DuckDB runs every MERGE);
+      accepted with a warning.
     - source_materialized: tell the merge that ``data`` reads a table the caller already
       materialized (the dbt plugin's temp-table staging), i.e. probing it is cheap and stable.
       Enables the empty-source short-circuit in ``merge_delta_clauses``: a zero-row source with no
@@ -2307,20 +2307,19 @@ def assert_source_unique(data, keys: List[str]) -> None:
     )
 
 
-def _merge_cardinality_guard(data, predicate: str, clauses: List[dict], streamed_exec: bool) -> None:
+def _merge_cardinality_guard(data, predicate: str, clauses: List[dict]) -> None:
     """Cardinality guard — applied to EVERY merge path (the dbt materialization and the conn.sql
     MERGE INTO handler all land here), so a keyed upsert behaves identically across them. A
     keyed merge/insert cannot resolve two source rows for one target row: Spark/Snowflake/BigQuery
     raise, and so does duckrun. So when the merge has an update/insert
     clause keyed on an equality predicate, require the source to be unique on that key. Skipped when
-    streamed_exec is set (``merge_streamed_exec``: the caller opts out of the check) or when
     the predicate isn't a plain AND-of-equalities (OR / non-equality / by-source-only — no key to check)."""
     has_upsert = any(
         c.get("clause") in ("matched", "not_matched")
         and c.get("action") in ("update", "update_all", "insert", "insert_all")
         for c in clauses
     )
-    if not has_upsert or streamed_exec:
+    if not has_upsert:
         return
     assert_source_unique(data, _merge_source_keys(predicate))
 
@@ -3043,7 +3042,7 @@ def _merge_clauses(
         timestamp_ntz=timestamp_ntz, existing_dt=existing_dt,
     )
 
-    _merge_cardinality_guard(data, predicate, clauses, streamed_exec)
+    _merge_cardinality_guard(data, predicate, clauses)
     effective_version = _merge_evolve_schema(path, data, storage_options, read_version,
                                              merge_schema, existing_columns=existing_columns)
 
@@ -3114,7 +3113,7 @@ def merge_delta_clauses(path: str, data, predicate: str, clauses: List[dict], *,
     """Run a MERGE described by an ORDERED list of clause dicts (see :func:`_merge_clauses`), with
     ``data`` made a DuckDB relation on the cursor that runs it (a private connection when the
     caller has none — see :func:`_write_source`)."""
-    for knob in ("max_spill_size", "max_temp_directory_size"):
+    for knob in ("max_spill_size", "max_temp_directory_size", "streamed_exec"):
         if kwargs.get(knob):
             logger.warning(f"merge: {knob} has no effect since 0.6.0 (DuckDB runs every MERGE)")
     cur, data, owned = _write_source(cur, data, storage_options)

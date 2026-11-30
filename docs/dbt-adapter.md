@@ -254,7 +254,7 @@ on-run-start: "{{ register_upstream_external_models() }}"
 | `when_not_matched_by_source` | merge: duckrun's own top-level `merge_clauses` key (`update` with a `set` map / `delete` / `do_nothing`) for rows the source doesn't carry. A dict using it opts out of the implicit defaults above; use upstream's portable `{'by': 'source', …}` entry inside `when_not_matched` to keep both. |
 | `merge_max_spill_size`  | no effect since 0.6.0: DuckDB runs every MERGE under its pinned `memory_limit` and spills to its temp directory. Accepted with a warning. |
 | `merge_max_temp_directory_size` | no effect since 0.6.0. Accepted with a warning. |
-| `merge_streamed_exec`   | no effect since 0.6.0. Accepted. |
+| `merge_streamed_exec`   | no effect since 0.6.0. Accepted with a warning. |
 | `incremental_predicates`| merge / insert: extra predicates AND-ed into the join condition. On `insert`, a `target.<part> = source.<part>` entry also unlocks partition pruning of the target probe. |
 | `on_schema_change`      | `ignore` (default) \| `append_new_columns` \| `fail`. `sync_all_columns` only *adds* — delta-rs can't drop columns. |
 | `partition_by`          | Delta partition column(s).                                                   |

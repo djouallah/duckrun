@@ -348,7 +348,7 @@ don't run other writers against a microbatch table during its window.
 | `target_file_size_mb` | per-model target parquet file size in **MB** (default 256). Same coverage and merge caveat as `max_row_group_size` |
 | `merge_schema` | allow schema evolution on write |
 | `merge_max_spill_size` | no effect since 0.6.0 (DuckDB runs every MERGE under `memory_limit`); accepted with a warning |
-| `merge_streamed_exec` | no effect since 0.6.0; accepted |
+| `merge_streamed_exec` | no effect since 0.6.0; accepted with a warning |
 | `merge_max_temp_directory_size` | no effect since 0.6.0; accepted with a warning |
 | `merge_clauses` / `merge_update_set_expressions` | dbt-duckdb-style custom clause list / per-column SET expressions — translated to the full MERGE clause list |
 | `storage_options` | per-model override |
@@ -471,8 +471,6 @@ OPTIMIZE for these tables", the answer is: you don't, it's built in.
   column to prune; lower DuckDB's `memory_limit` in a tight container; consider whether the model qualifies for a
   dedup-in-SQL `append` instead. A `merge` whose batch straddles many partitions is the
   worst case — its cost is the partition span, not the row count.
-- **Huge merge SOURCE (not target)**: set `merge_streamed_exec: true` so the source
-  streams instead of being collected.
 - **NULLs in `unique_key`**: SQL `NULL != NULL` — merge cannot match null keys and you
   will get duplicates. Filter or coalesce key columns in the model.
 - **A re-run "did nothing"**: correct merge behavior is idempotent — re-merging the
