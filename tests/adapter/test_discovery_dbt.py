@@ -181,3 +181,70 @@ def test_docs_stats_panel_reads_the_delta_log(project):
     assert stats["last_modified"]["include"] is True
     # And the relation itself is reported as a table (the delta_scan view classification).
     assert node["metadata"]["type"] == "BASE TABLE"
+
+
+LOCATED_SQL = """{{ config(materialized='incremental', incremental_strategy='append',
+                        location=env_var('DISCO_PATH') ~ '/elsewhere/t') }}
+select i as id from range(3) r(i)
+{% if is_incremental() %} where i > (select max(id) from {{ this }}) {% endif %}
+"""
+
+
+def _new_process():
+    """dbt-duckdb keeps one DuckDB per process; drop it, so the next command starts as a new one."""
+    from dbt.adapters.duckdb.connections import DuckDBConnectionManager
+    from dbt.adapters.duckrun.impl import DuckrunConnectionManager
+
+    DuckDBConnectionManager.close_all_connections()
+    DuckrunConnectionManager.close_all_connections()
+
+
+def _ids(path):
+    import duckdb
+    return [r[0] for r in duckdb.sql(f"select id from delta_scan('{path}') order by id").fetchall()]
+
+
+def test_a_model_with_its_own_location_is_incremental_in_a_new_process(project):
+    """Discovery lists root_path/<schema>, so a table at config(location=...) was unknown to the next
+    process: is_incremental() was false, and the full query was appended to the existing table."""
+    proj, root = project
+    (proj / "models" / "located.sql").write_text(LOCATED_SQL, encoding="utf-8")
+    for _ in range(2):
+        _new_process()
+        assert _dbt(proj, "run", "-s", "located").success
+        assert _ids(f"{root}/elsewhere/t") == [0, 1, 2]
+
+
+def test_an_unseen_table_is_not_appended_to_as_a_first_build(project):
+    """Without cache population the located table stays unknown to dbt: refuse, don't duplicate."""
+    proj, root = project
+    (proj / "models" / "located.sql").write_text(LOCATED_SQL, encoding="utf-8")
+    assert _dbt(proj, "run", "-s", "located").success
+    _new_process()
+    res = _dbt(proj, "run", "-s", "located", "--no-populate-cache")
+    assert not res.success
+    assert "compiled as a first build" in res.result.results[0].message
+    assert _ids(f"{root}/elsewhere/t") == [0, 1, 2]
+    _new_process()
+    assert _dbt(proj, "run", "-s", "located", "--no-populate-cache", "--full-refresh").success
+    assert _ids(f"{root}/elsewhere/t") == [0, 1, 2]
+
+
+def test_a_located_model_ignores_a_same_named_table_under_the_root(project):
+    """The first build at its own location is a full build even when root/<schema>/<name> exists."""
+    proj, root = project
+    duckrun.connect(root, schema="main", read_only=False).sql("create table located as select 99 as id")
+    (proj / "models" / "located.sql").write_text(LOCATED_SQL, encoding="utf-8")
+    _new_process()
+    assert _dbt(proj, "run", "-s", "located").success
+    assert _ids(f"{root}/elsewhere/t") == [0, 1, 2]
+
+
+def test_a_located_table_is_readable_by_a_command_that_builds_nothing(project):
+    proj, root = project
+    (proj / "models" / "located.sql").write_text(LOCATED_SQL, encoding="utf-8")
+    (proj / "models" / "down.sql").write_text("select max(id) as m from {{ ref('located') }}",
+                                              encoding="utf-8")
+    assert _dbt(proj, "run", "-s", "located").success
+    _new_process()
+    assert _dbt(proj, "show", "-s", "down").success

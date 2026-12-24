@@ -23,6 +23,19 @@ All notable changes to this project will be documented in this file.
   `id` alone and refused valid batches.
 - **`random()` and `uuid()` in a MERGE's `SET` / `VALUES` run per row.** They were evaluated once and
   the same value was written to every row.
+- **An incremental model with its own `config(location=...)` no longer duplicates its rows.** Discovery
+  lists `root_path/<schema>`, so a new process did not know the table, compiled the model as a first
+  build and appended the full query to it. Such models are now looked up at their own location, and
+  `dbt test` / `show` can read them. When dbt still has not seen a table that exists (for example with
+  `--no-populate-cache`), an `append` model that uses `is_incremental()` fails instead of duplicating.
+- **`run_python` no longer starts a second copy of a running job.** A dropped connection while polling
+  was read as a dead job: the script was started again, or its notebook deleted under it. Polling now
+  goes on through outages, and a job whose end was never seen is left alone, with a warning naming its
+  notebook. Dropped connections are also retried on OneLake listings.
+- **The read-only `dbt_project()` session refuses file exports anywhere in a script.** Only the first
+  statement was checked, so `select 1; copy ... to ...` wrote the file.
+- **An old `deltalake` gets the "upgrade and restart the kernel" message again**, not an `ImportError`
+  on `import duckrun`.
 
 ## [0.6.4]
 

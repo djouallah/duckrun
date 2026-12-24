@@ -75,6 +75,12 @@
 {% endmacro %}
 
 
+{#-- dbt's is_incremental(), for duckrun__build_delta, whose own argument of that name hides it. --#}
+{% macro duckrun__compiled_incrementally() %}
+  {{ return(is_incremental()) }}
+{% endmacro %}
+
+
 {% macro duckrun__build_delta(model_sql, pre_hooks, post_hooks, is_incremental) %}
 
   {%- set language = model['language'] -%}
@@ -102,6 +108,18 @@
        it exists, but the Delta table can't be opened at store time → a transient storage error,
        NOT a real absence) and refuse to overwrite an incremental dataset. --#}
   {%- set dbt_believes_exists = _delta_state['exists'] -%}
+
+  {#-- The opposite contradiction: the table is there, but the model was compiled with
+       is_incremental() false (another writer created it during this run, or
+       `--no-populate-cache` with config(location=...), which discovery then never saw). Its full
+       query must not be appended to the existing rows. --#}
+  {%- set _strategy = config.get('incremental_strategy') or ('merge' if config.get('unique_key') else 'append') -%}
+  {%- if dbt_believes_exists and _strategy == 'append' and model.config.materialized == 'incremental'
+        and 'is_incremental' in (model.raw_code or '') and not should_full_refresh() and not duckrun__compiled_incrementally() -%}
+    {% do exceptions.raise_compiler_error(
+        "duckrun: '" ~ model.name ~ "' was compiled as a first build (is_incremental() is false), but a table exists at '"
+        ~ location ~ "'. Appending the full query would duplicate its rows. Run it again without --no-populate-cache, or with --full-refresh.") %}
+  {%- endif -%}
 
   {#-- Does the model read `{{ this }}` (a read-modify-append on itself, e.g. an incremental append
        whose watermark is `max(ts) from {{ this }}`)? The compiled `model_sql` contains the rendered

@@ -266,12 +266,15 @@ class DuckrunAdapter(DuckDBAdapter):
         else:
             names = self._discover_via_glob(root_path, schema)
 
-        return [
+        # A model with its own location is looked up there; a folder of the same name under the root is
+        # not its table.
+        found = [
             self.Relation.create(
                 database=database, schema=schema, identifier=name, type=RelationType.Table
             )
             for name in names
         ]
+        return [r for r in found if self._relation_key(r) not in self._located] if self._located else found
 
     def _discover_via_rest(self, root_path, schema, so=None):
         """Table names under ``<root_path>/<schema>`` on a OneLake/ADLS store, via REST. ``so`` is
@@ -357,14 +360,9 @@ class DuckrunAdapter(DuckDBAdapter):
         (:meth:`_register_delta_views`) supply a per-worker cursor; default is the shared one.
         The caller has already created the schema (once, not per relation).
         """
-        root_path, _ = self.config.credentials.root_for(relation.database)
-        if not root_path:
+        location, _ = self._location_of(relation)
+        if not location:
             return
-        location = (
-            root_path.rstrip("/")
-            + "/" + str(relation.schema).strip('"')
-            + "/" + str(relation.identifier).strip('"')
-        )
         try:
             if cursor is None:
                 cursor = self._cursor()
@@ -447,9 +445,73 @@ class DuckrunAdapter(DuckDBAdapter):
             str(schema_relation.schema).strip('"').lower(),
         )
 
+    # Models with their own config(location=...): discovery lists root_path/<schema>, where they are
+    # not, so they are looked up one by one from their configs at cache population.
+    _located = {}        # (database, schema, identifier) -> (location, storage_options)
+    _located_live = {}   # (database, schema) -> [(relation, dt)] for those that exist
+    # `external` is left out on purpose: its location is an output file, not a Delta table.
+    _DELTA_MATERIALIZATIONS = ("table", "incremental", "delta", "seed", "snapshot")
+
+    @classmethod
+    def _relation_key(cls, relation):
+        return (*cls._prefetch_key(relation), str(relation.identifier).strip('"').lower())
+
+    def _location_of(self, relation):
+        """``(location, storage_options)`` of a relation's Delta table: its model's own
+        config(location=...), else ``<root>/<schema>/<identifier>``. ``(None, …)`` with no root."""
+        own = self._located.get(self._relation_key(relation))
+        if own is not None:
+            return own
+        root_path, so = self.config.credentials.root_for(relation.database)
+        if not root_path:
+            return None, so
+        return (root_path.rstrip("/") + "/" + str(relation.schema).strip('"')
+                + "/" + str(relation.identifier).strip('"')), so
+
+    def _locate_models(self, relation_configs, cache_schemas) -> None:
+        """Fill ``_located`` / ``_located_live`` for the models of ``cache_schemas`` that set
+        ``location``. A table that is not there is left out; one whose existence cannot be settled is
+        kept, so the build fails on opening it instead of taking an existing table for a new one."""
+        from concurrent.futures import ThreadPoolExecutor
+        from . import engine
+
+        self._located, self._located_live = {}, {}
+        wanted = {self._prefetch_key(s) for s in cache_schemas}
+        relations = []
+        for node in relation_configs:
+            cfg = getattr(node, "config", None)
+            location = cfg.get("location") if cfg is not None else None
+            if not location or cfg.get("materialized") not in self._DELTA_MATERIALIZATIONS:
+                continue
+            rel = self.Relation.create_from(
+                quoting=self.config, relation_config=node).incorporate(type=RelationType.Table)
+            if self._prefetch_key(rel) not in wanted:
+                continue
+            so = cfg.get("storage_options") or self.config.credentials.storage_options_for_location(location)
+            self._located[self._relation_key(rel)] = (location, so)
+            relations.append(rel)
+        if not relations:
+            return
+
+        def _open(rel):
+            location, so = self._location_of(rel)
+            try:
+                dt = engine.open_if_exists(location, so)
+                return dt is not None, dt
+            except Exception as exc:
+                logger.debug(f"duckrun: could not open {location!r}: {exc}")
+                return True, None
+
+        with ThreadPoolExecutor(max_workers=engine.pool_workers(len(relations))) as pool:
+            for rel, (exists, dt) in zip(relations, pool.map(_open, relations)):
+                if exists:
+                    self._located_live.setdefault(self._prefetch_key(rel), []).append((rel, dt))
+
     def _relations_cache_for_schemas(self, relation_configs, cache_schemas=None):
+        relation_configs = list(relation_configs)
         if not cache_schemas:
             cache_schemas = self._get_cache_schemas(relation_configs)
+        self._locate_models(relation_configs, cache_schemas)
         try:
             self._prefetched = self._prefetch_discovery(cache_schemas)
         except remote.OneLakeAccessError:
@@ -494,7 +556,8 @@ class DuckrunAdapter(DuckDBAdapter):
         by_key = {key: [] for key in listed}
         for (key, rel, loc, so), dt in zip(plan, dts):
             by_key[key].append((rel, loc, so, dt))
-        live = {key: self._live_relations(items, cur) for key, items in by_key.items()}
+        live = {key: self._live_relations(items, cur) + self._located_live.get(key, [])
+                for key, items in by_key.items()}
 
         # Schemas first (views need them; once per schema), then ONE concurrent bind pool
         # across all schemas' views.
@@ -524,7 +587,8 @@ class DuckrunAdapter(DuckDBAdapter):
                 return self._merge_discovered(in_memory, discovered)
 
         discovered = self._discover_delta_relations(schema_relation)
-        if not discovered:
+        located = self._located_live.get(self._prefetch_key(schema_relation), []) if self._located_live else []
+        if not discovered and not located:
             return in_memory
 
         # Filter to the relations that must actually surface — on OneLake, not
@@ -542,7 +606,7 @@ class DuckrunAdapter(DuckDBAdapter):
         dts = self._open_delta_tables([(loc, so) for loc in locs])
         live = self._live_relations(
             [(rel, loc, so, dt) for rel, loc, dt in zip(discovered, locs, dts)], cur
-        )
+        ) + located
         discovered = [rel for rel, _ in live]
         if not discovered:
             return in_memory
@@ -619,14 +683,9 @@ class DuckrunAdapter(DuckDBAdapter):
         if relation is None or not relation.identifier or not relation.schema:
             return False
         try:
-            root_path, so = self.config.credentials.root_for(relation.database)
-            if not root_path:
+            location, so = self._location_of(relation)
+            if not location:
                 return False
-            location = (
-                root_path.rstrip("/")
-                + "/" + str(relation.schema).strip('"')
-                + "/" + str(relation.identifier).strip('"')
-            )
 
             should_bind, dt = delta_dml.live_delta_target(self._cursor(), location, so)
             if not should_bind:
