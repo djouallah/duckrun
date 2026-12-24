@@ -52,7 +52,8 @@ class DuckrunReadOnlyError(RuntimeError):
 # session holding live store credentials. `classify` calls these passthrough (correctly: they are
 # native DuckDB, no delta_rs route), so the read-only cursor must catch them itself: unlike a
 # catalog write there is no delta_scan view downstream to refuse them.
-_COPY_HEAD = re.compile(r"\s*copy\b", re.I)
+# EXPLAIN ANALYZE runs the statement it explains, and EXECUTE runs what PREPARE stored.
+_COPY_HEAD = re.compile(r"\s*(?:prepare\s+\S+\s+as\s+)?(?:explain\s+(?:analyze\s+|\([^)]*\)\s*)?)?copy\b", re.I)
 _COPY_TO_KW = re.compile(r"\bto\b", re.I)   # leading \b: `manifesto` must not read as ... TO
 _EXPORT_HEAD = re.compile(r"\s*export\s+database\b", re.I)
 
@@ -287,9 +288,13 @@ class DuckrunDebugCursor(_DeltaBindCursor):
         no read-only view downstream to refuse them. ``COPY <table> FROM ...`` (a load into a
         scratch table) keeps working; a top-level ``TO`` is what marks the writing direction.
 
-        Single-statement by construction (classify takes one statement). A multi-statement script
-        whose first statement reads slips past the message — and then fails anyway, on the view, in
-        DuckDB. Degraded message, never degraded safety."""
+        Every statement of a script is checked: DuckDB runs them all, so ``select 1; copy … to …``
+        would otherwise write the file."""
+        for stmt in delta_dml.split_statements(str(sql)):
+            self._reject_write_statement(stmt)
+
+    @staticmethod
+    def _reject_write_statement(sql) -> None:
         first = " ".join(str(sql).split())[:120]
         if delta_dml.classify(sql) != "passthrough":
             raise DuckrunReadOnlyError(

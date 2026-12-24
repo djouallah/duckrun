@@ -233,3 +233,25 @@ def _bound(cur):
     can't fire while we are measuring whether it fired."""
     return sorted(r[0] for r in cur._cursor.sql(
         "select table_schema || '.' || table_name from information_schema.tables").fetchall())
+
+
+@pytest.mark.parametrize("stmt", [
+    "select 1; copy (select 1 as x) to '{out}' (format parquet)",
+    "-- note\nselect ';'; copy (select 1 as x) to '{out}'",
+    "explain analyze copy (select 1 as x) to '{out}'",
+    "prepare p as copy (select 1 as x) to '{out}'",
+])
+@pytest.mark.parametrize("api", ["sql", "execute"])
+def test_a_file_export_anywhere_in_a_script_is_rejected(tmp_path, creds, stmt, api):
+    from dbt.adapters.duckrun.environment import DuckrunReadOnlyError
+
+    out = tmp_path / "leak.out"
+    env, cur = _fresh_debug_cursor(creds)
+    with pytest.raises(DuckrunReadOnlyError):
+        getattr(cur, api)(stmt.format(out=out.as_posix()))
+    assert not out.exists()
+
+
+def test_a_script_of_reads_still_runs(creds):
+    env, cur = _fresh_debug_cursor(creds)
+    assert cur.sql("select 1; select 'copy a to b' as s").fetchall() == [("copy a to b",)]
