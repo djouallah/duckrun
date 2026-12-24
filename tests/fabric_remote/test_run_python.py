@@ -260,8 +260,7 @@ def test_run_python_lakehouse_inferred_when_single(tmp_path, monkeypatch):
 
 def test_run_python_parks_notebook_in_temp_folder(tmp_path, monkeypatch):
     """The throwaway notebook is created inside the duckrun_temp workspace folder (created on
-    first use). Cosmetic by contract — the root fallback when the folders API errors is covered
-    by the RemoteRunner rest-flow tests, whose fakes reject the folders routes."""
+    first use). Cosmetic by contract: see the root fallback below."""
     script = tmp_path / "job.py"
     script.write_text("print('hi')\n", encoding="utf-8")
     fake = FakeFabric()
@@ -304,3 +303,47 @@ def test_deploy_honours_workspace_folder(tmp_path, monkeypatch):
                         if url.endswith("/folders") else [])
     with pytest.raises(fr.RemoteRunError, match="workspace folder"):
         ws.deploy(str(nb), name="etl2", folder="jobs")
+
+
+def test_run_python_falls_back_to_the_root_when_folders_fail(tmp_path, monkeypatch):
+    """The temp folder is cosmetic: a tenant without the folders API still runs the script."""
+    script = tmp_path / "job.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+    fake = FakeFabric()
+
+    def no_folders(method, url, **kw):
+        if url.endswith("/folders"):
+            raise RuntimeError("no folders API")
+        return fake(method, url, **kw)
+    ws = _ws(no_folders, monkeypatch)
+    _stub_result(monkeypatch, [{"runid": "r", "returncode": 0, "success": True, "log": ""}])
+
+    assert ws.run_python(str(script), lakehouse="lake").success
+    assert "folderId" not in fake.notebook_body
+
+
+def test_workspace_guid_skips_name_resolution(monkeypatch):
+    guid = "12345678-1234-1234-1234-123456789abc"
+    monkeypatch.setattr(fr, "_http_request",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no lookup needed")))
+    assert Workspace(guid, token="T").id == guid
+
+
+def test_script_notebook_is_a_python_notebook_not_pyspark():
+    """The metadata Fabric keys off: wrong values create a Spark notebook."""
+    nb = fr.build_script_notebook("r1", "UEsDBA==", "job.py", [], RESULT,
+                                  pip=None, env=None, cores=8, setup=None)
+    md = nb["metadata"]
+    assert md["kernelspec"]["name"] == "jupyter"
+    assert md["microsoft"]["language_group"] == "jupyter_python"
+    assert md["language_info"]["name"] == "python"
+    assert all(c["metadata"]["microsoft"]["language_group"] == "jupyter_python" for c in nb["cells"])
+
+
+def test_zip_payload_folder_leaves_credential_files_behind(tmp_path, capsys):
+    for name in ("main.py", ".env", ".env.prod", "sp.pem", "ssh.key", "environment.py"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    data, _entry = fr._zip_payload(str(tmp_path), entry="main.py")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert set(zf.namelist()) == {"main.py", "environment.py"}
+    assert ".env.prod" in capsys.readouterr().out

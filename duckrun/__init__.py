@@ -34,7 +34,6 @@ del _s
 
 from .session import connect, DuckSession
 from .iceberg import IcebergSession
-from .fabric_remote import RemoteRunner, RemoteResult
 from .workspace import workspace, Workspace, ScriptResult
 # Debug a dbt model and get a DuckDB relation back. Safe to import eagerly: dbt_debug imports dbt
 # only inside its functions. `dbt.adapters` is already pulled in by session.py, but dbt's CLI layer
@@ -50,5 +49,4 @@ try:
 except PackageNotFoundError:  # running from a source tree that was never installed
     __version__ = "0+unknown"
 
-__all__ = ["connect", "DuckSession", "IcebergSession", "RemoteRunner", "RemoteResult",
-           "workspace", "Workspace", "ScriptResult", "dbt_project", "DbtProject", "__version__"]
+__all__ = ["connect", "DuckSession", "IcebergSession", "workspace", "Workspace", "ScriptResult", "dbt_project", "DbtProject", "__version__"]

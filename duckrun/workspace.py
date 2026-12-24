@@ -412,7 +412,7 @@ class Workspace:
     """A Fabric control-plane handle scoped to one workspace.
 
     The Fabric token defaults to :func:`duckrun.auth.get_fabric_token`; pass ``token`` to inject one
-    (mirrors ``RemoteRunner(fabric_token=...)``, and is the seam tests use).
+    (the seam tests use).
     """
 
     def __init__(self, workspace: str, token: Optional[str] = None):
@@ -795,10 +795,12 @@ class Workspace:
         """Run an arbitrary local Python script on Fabric compute and wait for it.
 
         ``script`` is a local ``.py`` file, or a folder shipped whole (build/vcs cruft excluded)
-        with ``entry='relative/script.py'`` naming what to execute. The script runs as a
+        with ``entry='relative/script.py'`` naming what to execute.
+        Credential files (``.env*``, ``*.pem``, ``*.key``, ``*.pfx``, ``*.p12``) are not sent; anything
+        else is, a ``profiles.yml`` included. The script runs as a
         SUBPROCESS of a throwaway Fabric Python notebook — a fresh interpreter on the ~135 GiB
         work disk, data-local to OneLake — with its stdout/stderr streamed back live as
-        ``[remote] …`` lines while it runs, exactly like ``RemoteRunner`` streams dbt.
+        ``[remote] …`` lines while it runs.
 
         ``lakehouse`` (name or id; inferred when the workspace has exactly one) hosts the tiny
         result/log round-trip files under ``Files/duckrun_remote/``. ``cores`` sizes the

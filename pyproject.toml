@@ -58,10 +58,9 @@ dependencies = [
     # Floor at the API generation the transfer code is written against: obstore is pre-1.0, where
     # minor releases can reshape the API — an old cached 0.x must not resolve.
     "obstore>=0.5",
-    # Were only transitive dbt dependencies until dbt became the [dbt] extra: packaging drives the
-    # runtime version guardrail (_runtime.py), pyyaml reads profiles.yml for RemoteRunner deploys.
+    # Was only a transitive dbt dependency until dbt became the [dbt] extra: it drives the runtime
+    # version guardrail (_runtime.py).
     "packaging",
-    "pyyaml",
 ]
 
 [project.optional-dependencies]

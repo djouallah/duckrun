@@ -1,7 +1,7 @@
 name: aemo
 
 # The AEMO project, run REMOTELY on Microsoft Fabric compute by default: the runner ships the dbt
-# logic into a throwaway Fabric Python notebook (RemoteRunner) that runs `dbt build` + `dbt test`
+# logic into a throwaway Fabric Python notebook (Workspace.run_python) that runs `dbt build` + `dbt test`
 # there, then deletes it — that's the point of going remote (Fabric compute, co-located with the
 # lakehouse, far bigger data than a 2-core runner). The runner only orchestrates + does the light
 # post-steps (docs, catalog stats, the SORTED BY AUTO dogfood) reading the remotely-built OneLake
@@ -53,7 +53,7 @@ jobs:
       # auth._github_oidc_token.
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      # The remote build runs on Fabric with RemoteRunner placing all scratch (DuckDB spill,
+      # The remote build runs on Fabric with run_python placing all scratch (DuckDB spill,
       # tempfile, dbt target) on the notebook's ~1.9 TiB local work disk instead of the cramped
       # ~19 GiB /tmp. process_limit caps how many CSVs the fct_scada/fct_price merge folds per run;
       # the spill scales with how many monthly partitions the merge rewrites. DuckDB runs the merge
@@ -82,7 +82,7 @@ jobs:
         # download_limit). Few pending (a quick re-run) -> run dbt LOCALLY in-process; many pending
         # (a backfill / long gap) -> ship the logic to a throwaway Fabric Python notebook (the SKU is
         # set by REMOTE_CORES in run_build.py, printed in the pre-flight next to the backlog).
-        # Local vs remote is just which runner run_build.py constructs. -u so the [duckrun.remote]
+        # -u so the [duckrun.remote]
         # log survives interruption; the full remote dbt log is printed. Exit non-zero on any failure.
         run: python -u scripts/run_build.py
       - name: dbt docs generate (static, real catalog over abfss:// Delta tables)

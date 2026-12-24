@@ -1,45 +1,25 @@
-"""Run a duckrun dbt project on Fabric compute via a throwaway notebook.
+"""Fabric REST plumbing behind :class:`duckrun.workspace.Workspace`.
 
-Fabric has no Livy-for-Python endpoint, so the way to run arbitrary Python/dbt on Fabric compute
-is: create a temporary notebook through the REST control plane, run it on demand, poll it to
-completion, read back a small result file it wrote to OneLake Files, then delete the notebook.
+Two halves:
 
-The public surface is :class:`RemoteRunner`, a drop-in for ``dbt.cli.main.dbtRunner``::
+* the control plane: workspace and item lookup, item create / update from an inline definition, jobs,
+  schedules, semantic-model refresh, long-running operations;
+* the throwaway-notebook executor behind :meth:`Workspace.run_python`. Fabric has no
+  Livy-for-Python endpoint, so arbitrary Python runs on Fabric compute by creating a temporary
+  notebook, running it on demand, tailing its log, reading back a small result file it wrote to
+  OneLake Files, and deleting it.
 
-    from duckrun import RemoteRunner
-    os.chdir(dbt_path)
-    dbt = RemoteRunner(cores=8)                       # was: dbt = dbtRunner()
-    args = ["--target", "fabric", "--profiles-dir", ".", "--target-path", "/tmp/dbt_target"]
-    run_res  = dbt.invoke(["run",  *args])            # one temp notebook: create -> run -> delete
-    test_res = dbt.invoke(["test", *args])            # another temp notebook
-
-Local vs remote is chosen purely by which runner you construct — there is no profile flag. The
-project comes from the current directory + the ``--project-dir``/``--profiles-dir`` in the args,
-exactly like ``dbtRunner``. ``cores`` is the only knob: the vCores of the Fabric Python notebook the
-job runs on (memory scales with it); ``None`` takes the workspace default, so ``RemoteRunner()`` is a
-true drop-in.
-
-The optional ``with`` form batches every ``.invoke()`` into ONE notebook::
-
-    with RemoteRunner(cores=8) as dbt:
-        run_res  = dbt.invoke(["run",  *args])        # queued
-        test_res = dbt.invoke(["test", *args])        # queued
-    # block exit: one notebook runs [run, test], then is deleted; both results populated.
-
-Nothing here changes how a normal (local) dbt run behaves — it is an alternative launcher.
+Internal module: the public surface is ``duckrun.workspace()``.
 """
 import base64
 import io
 import json
 import os
-import re
-import shlex
 import uuid
 import zipfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from dbt.adapters.duckrun import remote as _remote
-from dbt.adapters.duckrun.secret import TOKEN_KEYS as _TOKEN_KEYS
 
 from . import auth
 
@@ -48,11 +28,10 @@ _FABRIC_API = "https://api.fabric.microsoft.com/v1"
 # OneLake / ADLS Gen2 data-plane version, for reading back the result file (mirrors remote.py).
 _DFS_API_VERSION = "2023-11-03"
 
-# Project dirs that must never travel to the remote notebook: build/output/vcs cruft.
+# Payload dirs that must never travel to the remote notebook: build/output/vcs cruft.
 _ZIP_EXCLUDE_DIRS = {"target", "dbt_packages", "logs", ".git", "__pycache__", ".venv", "venv"}
-# _TOKEN_KEYS (imported above from secret): storage_options keys that carry a laptop bearer token —
-# stripped from the profile we ship, so the remote notebook authenticates through its own Fabric
-# runtime token (notebookutils) instead. Shared with secret.bearer_token so the spellings can't drift.
+# Files that hold credentials by convention: a payload folder is sent without them.
+_ZIP_EXCLUDE_SUFFIXES = (".pem", ".key", ".pfx", ".p12")
 
 # Terminal Fabric job-instance states.
 _JOB_DONE = {"Completed", "Failed", "Cancelled", "Deduped"}
@@ -75,154 +54,23 @@ class RemoteRunError(RuntimeError):
     """The remote notebook job failed, timed out, or its result could not be read back.
 
     ``item_id`` is the temp notebook the failed run happened in, when one was created — a job that
-    burned capacity before dying is exactly the one worth attributing (see ``RemoteResult``)."""
+    burned capacity before dying is exactly the one worth attributing."""
 
     item_id: Optional[str] = None
 
 
-class RemoteResult:
-    """A lightweight stand-in for dbt's ``dbtRunnerResult``: enough for the common
-    ``res.success`` / ``res.result`` check, NOT the full object. ``result`` is a list of
-    ``{"node": name, "status": status}`` dicts as reported by the remote run.
-
-    ``item_id`` is the GUID of the temp notebook the run happened in — reported whether or not the
-    notebook still exists, since Fabric bills the run's compute against that item and the id stays
-    the join key to the capacity data long after the item is deleted. Every command batched into one
-    ``with`` block shares the notebook, so they all report the same id.
-
-    In the batched (``with``) form this is returned empty from ``.invoke()`` and filled in when the
-    block exits; in the plain form it is already populated on return."""
-
-    def __init__(self):
-        self.success: Optional[bool] = None
-        self.result: Optional[List[dict]] = None
-        self.exception = None
-        self.item_id: Optional[str] = None
-
-    def __repr__(self):
-        return f"RemoteResult(success={self.success}, nodes={len(self.result or [])})"
-
-
 # --------------------------------------------------------------------------------------------------
-# Profile resolution (minimal dbt profiles.yml read — no dbt internals)
+# Payload packaging + notebook building (pure — no network)
 # --------------------------------------------------------------------------------------------------
 
-def _render_env_var(value):
-    """Resolve ``{{ env_var('NAME') }}`` / ``env_var("NAME", "default")`` in a scalar profile value.
-    A deliberately tiny subset of dbt's Jinja — enough for the common case where root_path or a token
-    comes from the environment. Non-strings and plain literals pass through unchanged."""
-    if not isinstance(value, str) or "env_var" not in value:
-        return value
-
-    def _sub(m):
-        name = m.group("name")
-        default = m.group("default")
-        return os.environ.get(name, default if default is not None else "")
-
-    pattern = re.compile(
-        r"(?:\{\{\s*)?"  # optional surrounding Jinja braces
-        r"env_var\(\s*['\"](?P<name>[^'\"]+)['\"]\s*(?:,\s*['\"](?P<default>[^'\"]*)['\"]\s*)?\)"
-        r"(?:\s*\}\})?"
-    )
-    return pattern.sub(_sub, value)
-
-
-def _load_yaml(path: str) -> dict:
-    import yaml  # a dbt-core dependency, always present alongside the adapter
-    with open(path, "r", encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
-
-
-def resolve_target(project_dir: str, profiles_dir: Optional[str], target: Optional[str]) -> dict:
-    """The active target's output block from profiles.yml, resolved the way dbt would: profile name
-    from ``dbt_project.yml``, target from the ``--target`` (or the profile default). ``env_var`` in
-    ``root_path`` is rendered so the OneLake workspace can be derived. Returns the raw output dict."""
-    proj = _load_yaml(os.path.join(project_dir, "dbt_project.yml"))
-    profile_name = proj.get("profile")
-    if not profile_name:
-        raise RemoteRunError(f"no `profile:` in {os.path.join(project_dir, 'dbt_project.yml')}")
-    pdir = profiles_dir or os.environ.get("DBT_PROFILES_DIR") or project_dir
-    profiles = _load_yaml(os.path.join(pdir, "profiles.yml"))
-    prof = profiles.get(profile_name)
-    if not prof:
-        raise RemoteRunError(f"profile {profile_name!r} not found in {pdir}/profiles.yml")
-    tgt = target or prof.get("target")
-    outputs = prof.get("outputs", {})
-    if tgt not in outputs:
-        raise RemoteRunError(f"target {tgt!r} not found under profile {profile_name!r}")
-    out = dict(outputs[tgt])
-    # Render env_var, then expand the OneLake `<workspace>/<item>` shorthand — this reader stands in
-    # for DuckrunCredentials (which would otherwise do it), so onelake_parts below always sees a
-    # full abfss:// URL no matter which spelling the profile uses.
-    out["root_path"] = _remote.expand_onelake_shorthand(_render_env_var(out.get("root_path")))
-    return out
-
-
-def _scrub_profiles_yaml(project_dir: str, profiles_dir: Optional[str]) -> str:
-    """The project's profiles.yml as text with every laptop bearer token removed from
-    ``storage_options`` — the remote notebook re-acquires a token from its Fabric runtime. Non-token
-    storage_options (account names, etc.) are preserved."""
-    import yaml
-    pdir = profiles_dir or os.environ.get("DBT_PROFILES_DIR") or project_dir
-    profiles = _load_yaml(os.path.join(pdir, "profiles.yml"))
-    for prof in profiles.values():
-        for out in (prof.get("outputs") or {}).values():
-            so = out.get("storage_options")
-            if isinstance(so, dict):
-                for k in _TOKEN_KEYS:
-                    so.pop(k, None)
-            for cat in (out.get("catalogs") or {}).values():
-                cso = cat.get("storage_options")
-                if isinstance(cso, dict):
-                    for k in _TOKEN_KEYS:
-                        cso.pop(k, None)
-    return yaml.safe_dump(profiles, default_flow_style=False, sort_keys=False)
-
-
-# --------------------------------------------------------------------------------------------------
-# OneLake path helpers
-# --------------------------------------------------------------------------------------------------
-
-def onelake_parts(root_path: str):
-    """``abfss://<workspace>@<host>/<lakehouse>/Tables[/...]`` -> (workspace, lakehouse, host,
-    files_base). ``files_base`` is the sibling Files area, ``abfss://<workspace>@<host>/<lakehouse>/Files``.
-    workspace/lakehouse may be friendly names or GUIDs."""
-    if not root_path or not root_path.startswith("abfss://"):
-        raise RemoteRunError(f"RemoteRunner needs an abfss:// (OneLake) root_path; got {root_path!r}")
-    workspace, host, path = _remote._parse_abfss(root_path)
-    lakehouse = path.split("/", 1)[0] if path else ""
-    if not (workspace and host and lakehouse):
-        raise RemoteRunError(f"could not parse workspace/lakehouse from root_path {root_path!r}")
-    files_base = f"abfss://{workspace}@{host}/{lakehouse}/Files"
-    return workspace, lakehouse, host, files_base
-
-
-# --------------------------------------------------------------------------------------------------
-# Project packaging + notebook building (pure — no network)
-# --------------------------------------------------------------------------------------------------
-
-def zip_project(project_dir: str, profiles_dir: Optional[str] = None) -> bytes:
-    """Zip the dbt project (SQL/YAML/seeds/macros/...) minus build/vcs cruft, with a token-scrubbed
-    ``profiles.yml`` written at the root so the remote run authenticates through its own Fabric
-    token. Returns the raw zip bytes."""
-    buf = io.BytesIO()
-    project_dir = os.path.abspath(project_dir)
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(project_dir):
-            dirs[:] = [d for d in dirs if d not in _ZIP_EXCLUDE_DIRS]
-            for name in files:
-                full = os.path.join(root, name)
-                arc = os.path.relpath(full, project_dir).replace(os.sep, "/")
-                if arc == "profiles.yml":
-                    continue  # replaced by the scrubbed copy below
-                zf.writestr(arc, _read_bytes(full))
-        zf.writestr("profiles.yml", _scrub_profiles_yaml(project_dir, profiles_dir))
-    return buf.getvalue()
+def _holds_credentials(name: str) -> bool:
+    low = name.lower()
+    return low == ".env" or low.startswith(".env.") or low.endswith(_ZIP_EXCLUDE_SUFFIXES)
 
 
 def _zip_payload(source: str, entry: Optional[str] = None):
     """Zip an arbitrary Python payload for :meth:`Workspace.run_python` — a single ``.py`` file,
-    or a folder (minus the same build/vcs cruft ``zip_project`` excludes). Returns
+    or a folder, minus build/vcs cruft and credential files (``.env*``, ``*.pem``, ``*.key``, …). Returns
     ``(zip_bytes, entry_rel)`` where ``entry_rel`` is the archive-relative script to execute:
     the file itself for a file payload; for a folder, ``entry`` names it (relative to the
     folder) and is validated against the archive."""
@@ -244,6 +92,9 @@ def _zip_payload(source: str, entry: Optional[str] = None):
             for name in files:
                 full = os.path.join(root, name)
                 arc = os.path.relpath(full, source).replace(os.sep, "/")
+                if _holds_credentials(name):
+                    _log(f"not sent (credential file): {arc}")
+                    continue
                 zf.writestr(arc, _read_bytes(full))
     with zipfile.ZipFile(io.BytesIO(buf.getvalue())) as zf:
         if entry_rel not in zf.namelist():
@@ -254,47 +105,6 @@ def _zip_payload(source: str, entry: Optional[str] = None):
 def _read_bytes(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
-
-
-# A forwarded env var whose NAME matches this is a secret and is NEVER shipped to the notebook — the
-# storage token in particular comes from notebookutils inside Fabric, not from us.
-_SECRET_RE = re.compile(r"TOKEN|SECRET|KEY|PASSWORD|PWD|CRED", re.IGNORECASE)
-# env_var('NAME') / env_var("NAME", default) as dbt writes it in models/macros/profiles.
-_ENV_VAR_RE = re.compile(r"""env_var\(\s*['"]([^'"]+)['"]""")
-
-
-def _scan_env_var_names(project_dir: str):
-    """The set of ``env_var('NAME')`` names referenced anywhere in the project's SQL/YAML/Python —
-    i.e. the config the embedded logic will read at run time. Used to forward exactly those (minus
-    secrets) into the notebook."""
-    names = set()
-    for root, dirs, files in os.walk(project_dir):
-        dirs[:] = [d for d in dirs if d not in _ZIP_EXCLUDE_DIRS]
-        for name in files:
-            if not name.endswith((".sql", ".yml", ".yaml", ".py")):
-                continue
-            try:
-                text = _read_bytes(os.path.join(root, name)).decode("utf-8", "ignore")
-            except OSError:
-                continue
-            names.update(_ENV_VAR_RE.findall(text))
-    return names
-
-
-def _normalize_command(args: List[str]) -> List[str]:
-    """Drop any user ``--project-dir``/``--profiles-dir`` (they point at laptop paths) so the remote
-    cell can force both to the unpacked project dir; keep everything else (verb, --select, --target,
-    --target-path, ...) verbatim."""
-    out, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a in ("--project-dir", "--profiles-dir"):
-            skip = True
-            continue
-        out.append(a)
-    return out
 
 
 def _python_code_cell(src: str) -> dict:
@@ -345,136 +155,6 @@ def _python_notebook(cells: List[dict]) -> dict:
     }
 
 
-def build_notebook(runid: str, project_b64: str, commands: List[List[str]],
-                   result_path: str, install_target: str, env: Optional[Dict[str, str]],
-                   cores: Optional[int]) -> dict:
-    """Build the throwaway notebook (nbformat 4) that installs duckrun, unpacks the project, runs
-    each dbt command via ``dbtRunner``, writes a small result JSON to OneLake Files, and exits with a
-    summary. Pure: no network, no Fabric.
-
-    ``install_target`` is the exact pip requirement (``duckrun==<v>`` or a ``git+…`` spec). ``env`` is
-    the non-secret config to export before dbt runs (the project's own ``env_var`` names — never a
-    token). ``cores`` sets the Python-notebook compute via a ``%%configure`` cell."""
-    commands = [_normalize_command(c) for c in commands]
-    env = env or {}
-
-    # First cell: set the single-node compute size (Fabric honors %%configure vCores on API-triggered
-    # runs). Recommended values [4, 8, 16, 32, 64]; memory scales with vCores. Omitted when cores is None.
-    configure = None
-    if cores:
-        configure = "%%configure -f\n" + json.dumps({"vCores": int(cores)})
-
-    # Install duckrun, then restartPython() so the just-upgraded duckdb/deltalake (the runtime
-    # pre-installs both) are the ones imported in the work cell. restartPython is the SUPPORTED restart
-    # in a Python notebook; the earlier -9 crash was from this landing in a *PySpark* notebook — the
-    # metadata below (microsoft.language_group = jupyter_python) is what makes this a Python notebook.
-    setup = (
-        f"!pip install -q {shlex.quote(install_target)} --upgrade\n"
-        "import notebookutils\n"
-        "notebookutils.session.restartPython()\n"
-    )
-
-    # The whole body is wrapped so ANY failure (a bad pip install, an import error, a dbt crash) is
-    # captured with its traceback and written to OneLake before the notebook exits — otherwise the
-    # cell exception cancels the session and the runner gets no log to diagnose from. We always exit
-    # cleanly (the run's real success/failure is read from the per-command results, not the job state).
-    work = (
-        "import os, io, json, base64, zipfile, contextlib, traceback\n"
-        f"for _k, _v in {json.dumps(env)}.items():\n"
-        "    os.environ[_k] = _v\n"
-        # A Fabric notebook's container disk (/, /tmp) is a cramped ~19 GiB overlay, but the
-        # working area /home/trusted-service-user/work is a ~135 GiB local disk. Run everything
-        # there — the project, dbt's target/, DuckDB's spill (it defaults temp_directory to cwd),
-        # delta_rs write staging + tempfile downloads (TMPDIR) — so a big build doesn't fill /tmp.
-        # Fall back to /tmp off Fabric (the dir won't exist), keeping RemoteRunner host-agnostic.
-        "_SCRATCH = '/home/trusted-service-user/work' if os.path.isdir('/home/trusted-service-user/work') else '/tmp'\n"
-        "_TMPDIR = os.path.join(_SCRATCH, 'duckrun_tmp')\n"
-        "os.makedirs(_TMPDIR, exist_ok=True)\n"
-        "os.environ['TMPDIR'] = _TMPDIR\n"
-        f"RUNID = {runid!r}\n"
-        f"RESULT_PATH = {result_path!r}\n"
-        f"COMMANDS = {json.dumps(commands)}\n"
-        f"PROJECT_B64 = {project_b64!r}\n"
-        "PROJ = os.path.join(_SCRATCH, 'duckrun_proj', RUNID)\n"
-        "_buf = io.StringIO()\n"
-        # Live log: a daemon thread flushes the captured dbt output to a .log beside the result
-        # JSON every ~15s, so the runner can TAIL the build as it happens instead of printing
-        # opaque 'InProgress' heartbeats for an hour. Best-effort: a failed flush never touches
-        # the build, and the full log still travels in the result JSON at the end.
-        "LOG_PATH = RESULT_PATH[:-5] + '.log'\n"
-        "import threading as _th\n"
-        "_log_done = _th.Event()\n"
-        "def _flush_log():\n"
-        "    import notebookutils as _nb\n"
-        "    _last = -1\n"
-        "    while True:\n"
-        "        _stop = _log_done.wait(15)\n"
-        "        _v = _buf.getvalue()\n"
-        "        if len(_v) != _last:\n"
-        "            _last = len(_v)\n"
-        "            try:\n"
-        "                _nb.fs.put(LOG_PATH, _v, overwrite=True)\n"
-        "            except Exception:\n"
-        "                pass\n"
-        "        if _stop:\n"
-        "            return\n"
-        "_th.Thread(target=_flush_log, daemon=True).start()\n"
-        # Log the actual scratch disk the job landed on — DuckDB caps its temp spill at the free space
-        # of this drive (temp_directory defaults to cwd, which is under _SCRATCH), so this is the real
-        # spill ceiling. Printed to _buf so it reaches the runner's log even when the build then fails.
-        "import shutil as _sh\n"
-        "for _p in (_SCRATCH, '/tmp'):\n"
-        "    try:\n"
-        "        _u = _sh.disk_usage(_p)\n"
-        "        _buf.write(f'[duckrun] disk {_p}: {_u.free//2**30} GiB free / {_u.total//2**30} GiB total\\n')\n"
-        "    except Exception as _e:\n"
-        "        _buf.write(f'[duckrun] disk {_p}: n/a ({_e})\\n')\n"
-        "_buf.write(f'[duckrun] TMPDIR={_TMPDIR}\\n')\n"
-        "results = []\n"
-        "try:\n"
-        "    os.makedirs(PROJ, exist_ok=True)\n"
-        "    with zipfile.ZipFile(io.BytesIO(base64.b64decode(PROJECT_B64))) as _z:\n"
-        "        _z.extractall(PROJ)\n"
-        "    os.chdir(PROJ)\n"
-        "    from dbt.cli.main import dbtRunner\n"
-        "    _dbt = dbtRunner()\n"
-        "    for _cmd in COMMANDS:\n"
-        "        _full = _cmd + ['--project-dir', PROJ, '--profiles-dir', PROJ]\n"
-        "        _ok, _nodes, _err = False, [], None\n"
-        "        try:\n"
-        "            with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_buf):\n"
-        "                _res = _dbt.invoke(_full)\n"
-        "            _ok = bool(getattr(_res, 'success', False))\n"
-        "            for _r in (getattr(_res, 'result', None) or []):\n"
-        "                _node = getattr(getattr(_r, 'node', None), 'name', None)\n"
-        "                if _node is not None:\n"
-        "                    _nodes.append({'node': _node, 'status': str(getattr(_r, 'status', ''))})\n"
-        "        except Exception:\n"
-        "            _err = traceback.format_exc(); _buf.write('\\n' + _err)\n"
-        "        results.append({'command': _cmd, 'success': _ok, 'nodes': _nodes, 'error': _err})\n"
-        "except Exception:\n"
-        "    _buf.write('\\n' + traceback.format_exc())\n"
-        "# one result per command even if setup blew up before the loop\n"
-        "for _cmd in COMMANDS[len(results):]:\n"
-        "    results.append({'command': _cmd, 'success': False, 'nodes': [], 'error': 'setup failed'})\n"
-        "_log_done.set()\n"
-        "_payload = json.dumps({'runid': RUNID, 'results': results, 'log': _buf.getvalue()})\n"
-        "import notebookutils\n"
-        "try:\n"
-        "    notebookutils.fs.put(RESULT_PATH, _payload, overwrite=True)\n"
-        "except Exception:\n"
-        "    pass\n"
-        "notebookutils.notebook.exit(json.dumps({'runid': RUNID, 'results': results}))\n"
-    )
-
-    cells = [_python_code_cell(configure)] if configure else []
-    cells += [_python_code_cell(setup), _python_code_cell(work)]
-
-    nb = _python_notebook(cells)
-    nb["metadata"]["duckrun"] = {"cores": cores, "runid": runid}
-    return nb
-
-
 def build_script_notebook(runid: str, payload_b64: str, entry: str, args: List[str],
                           result_path: str, pip: Optional[List[str]], env: Optional[Dict[str, str]],
                           cores: Optional[int], setup: Optional[str] = None) -> dict:
@@ -489,7 +169,7 @@ def build_script_notebook(runid: str, payload_b64: str, entry: str, args: List[s
     first (``say``/``tee``/``WORK`` available) — the hook for e.g. installing a portable JDK.
     The harness itself needs nothing installed: ``notebookutils`` ships with the runtime.
 
-    Like ``build_notebook``, the whole body is wrapped so ANY failure lands, with its traceback
+    The whole body is wrapped so ANY failure lands, with its traceback
     and log, in the result JSON — the cell always exits cleanly and the runner judges success
     from ``returncode``, not the Fabric job state."""
     cfg = {"runid": runid, "entry": entry, "args": [str(a) for a in (args or [])],
@@ -503,14 +183,16 @@ def build_script_notebook(runid: str, payload_b64: str, entry: str, args: List[s
         "import base64, io, json, os, subprocess, sys, threading, traceback, zipfile\n"
         f"CFG = {cfg!r}\n"
         f"PAYLOAD_B64 = {payload_b64!r}\n"
-        # Same scratch policy as build_notebook: the ~135 GiB work disk, not the cramped overlay.
+        # A Fabric notebook's /tmp is a cramped ~19 GiB overlay; the work dir is a ~135 GiB local disk.
+        # Unpack, spill (DuckDB's temp_directory defaults under cwd) and TMPDIR all go there.
         "_SCRATCH = '/home/trusted-service-user/work' if os.path.isdir('/home/trusted-service-user/work') else '/tmp'\n"
         "_TMPDIR = os.path.join(_SCRATCH, 'duckrun_tmp')\n"
         "os.makedirs(_TMPDIR, exist_ok=True)\n"
         "os.environ['TMPDIR'] = _TMPDIR\n"
         "WORK = os.path.join(_SCRATCH, 'duckrun_py', CFG['runid'])\n"
         "_buf = io.StringIO()\n"
-        # Live log: identical flusher to build_notebook's — the runner tails LOG_PATH.
+        # Live log: a daemon thread flushes the captured output beside the result JSON every ~15s, so
+        # the runner can tail the run as it happens. Best-effort: a failed flush never touches the job.
         "LOG_PATH = CFG['result'][:-5] + '.log'\n"
         "_log_done = threading.Event()\n"
         "def _flush_log():\n"
@@ -936,7 +618,7 @@ def _run_job_and_wait(token: str, ws_id: str, item_id: str, job_type: str = "Run
     ``job_type`` is the Fabric job kind — ``"RunNotebook"`` for a notebook, ``"Pipeline"`` for a data
     pipeline. Compute size (vCores) is carried by the notebook's ``%%configure`` cell, which API runs
     honor. ``tail`` (optional zero-arg callable) is invoked once per poll — the hook the runner uses
-    to stream the remote dbt log live; its failures are swallowed (tailing must never kill a run).
+    to stream the remote log live; its failures are swallowed (tailing must never kill a run).
     Status lines are only printed on TRANSITIONS so the tailed log is the heartbeat, not
     'InProgress' spam."""
     resp = _http_request(
@@ -1064,9 +746,8 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
                       notebook: dict, result_path: str, attempts: int = 1,
                       backoffs=(180, 600), keep_notebook: bool = False) -> dict:
     """THE shared notebook executor — create the item, run it while live-tailing its ``.log``
-    (each new chunk printed as ``[remote] …``), read the result JSON back, tear down. Both
-    ``RemoteRunner`` (dbt) and :meth:`Workspace.run_python` (arbitrary scripts) run through
-    here, so transport fixes land once.
+    (each new chunk printed as ``[remote] …``), read the result JSON back, tear down. Behind
+    :meth:`Workspace.run_python`.
 
     Session-level failures — the job dies WITHOUT writing the result JSON, i.e. the payload
     never ran (typically capacity throttling right after another heavy job, or contention) —
@@ -1133,161 +814,8 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
     raise err
 
 
-# --------------------------------------------------------------------------------------------------
-# The runner
-# --------------------------------------------------------------------------------------------------
-
-class RemoteRunner:
-    """Drop-in for ``dbtRunner`` that runs each ``.invoke()`` on Fabric compute via a temporary
-    notebook. See the module docstring for usage. ``cores`` is the Fabric Python-notebook vCores
-    (None = workspace default). ``target``/``profiles_dir``/``project_dir`` default to the values in
-    the invoked args / the current directory, matching ``dbtRunner``.
-
-    The ``*_token`` and ``*_fn`` parameters are injection seams for tests; production leaves them
-    None and the tokens are acquired via :mod:`duckrun.auth`."""
-
-    def __init__(self, cores: Optional[int] = None, *, target: Optional[str] = None,
-                 profiles_dir: Optional[str] = None, project_dir: Optional[str] = None,
-                 env: Optional[Dict[str, str]] = None, forward_env: bool = True,
-                 pip_spec: Optional[str] = None, duckrun_version: Optional[str] = None,
-                 fabric_token: Optional[str] = None, storage_token: Optional[str] = None):
-        # Fail fast on a size Fabric will reject anyway — the late error is an opaque job failure.
-        if cores is not None and cores not in (4, 8, 16, 32, 64):
-            raise RemoteRunError(
-                f"cores={cores!r} is not a Fabric Python-notebook size; use 4, 8, 16, 32 or 64 "
-                "(or omit it for the workspace default)."
-            )
-        self.cores = cores
-        self.target = target
-        self.profiles_dir = profiles_dir
-        self.project_dir = project_dir
-        self.env = env or {}
-        self.forward_env = forward_env
-        self.pip_spec = pip_spec
-        self._fabric_token = fabric_token
-        self._storage_token = storage_token
-        if duckrun_version is None:
-            from . import __version__
-            duckrun_version = None if __version__ in ("0+unknown", "") else __version__
-        self.duckrun_version = duckrun_version
-        self._queue: Optional[List] = None  # active only inside a `with` block
-
-    def _install_target(self) -> str:
-        """The exact pip requirement the notebook installs: an explicit ``pip_spec`` (e.g. a
-        ``git+…@sha`` branch install) wins; otherwise the local version as ``duckrun==<v>`` (bare
-        ``duckrun`` when the version is unknown). The notebook runs dbt, so it always installs the
-        ``[dbt]`` extra — a bare ``git+…`` URL spec is named ``duckrun[dbt] @ <url>`` for that."""
-        if self.pip_spec:
-            if "://" in self.pip_spec and " @ " not in self.pip_spec:
-                return f"duckrun[dbt] @ {self.pip_spec}"
-            return self.pip_spec
-        return f"duckrun[dbt]=={self.duckrun_version}" if self.duckrun_version else "duckrun[dbt]"
-
-    def _resolve_env(self, project_dir: str) -> Dict[str, str]:
-        """The config env to export in the notebook: the project's own ``env_var`` names pulled from
-        the current environment (secrets excluded), overlaid by the explicit ``env=`` dict. Never
-        includes a token — inside Fabric the storage token comes from ``notebookutils``."""
-        forwarded: Dict[str, str] = {}
-        if self.forward_env:
-            for name in _scan_env_var_names(project_dir):
-                if name in os.environ and not _SECRET_RE.search(name):
-                    forwarded[name] = os.environ[name]
-        forwarded.update(self.env)
-        # Expand any OneLake `<workspace>/<item>` shorthand before it travels. The notebook installs
-        # duckrun from PyPI, which may predate the shorthand; shipping the full abfss:// URL keeps the
-        # remote run working on any version. A no-op for every other value (the shorthand shapes —
-        # a `.Lakehouse`/`.Warehouse` item or a GUID pair — are never a plain config string).
-        return {k: _remote.expand_onelake_shorthand(v) for k, v in forwarded.items()}
-
-    def __enter__(self):
-        self._queue = []
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        queue, self._queue = self._queue, None
-        if exc_type is not None or not queue:
-            return False
-        commands = [cmd for cmd, _ in queue]
-        proxies = [proxy for _, proxy in queue]
-        item_id, results = self._run(commands)
-        for proxy, res in zip(proxies, results):
-            _apply(proxy, res, item_id)
-        return False
-
-    def invoke(self, args) -> RemoteResult:
-        """Run ``args`` (a dbt CLI arg list, e.g. ``["run", "--select", "foo"]``) remotely. In a
-        ``with`` block the command is queued and an empty proxy is returned (filled at block exit);
-        otherwise it runs immediately on its own notebook and returns a populated result."""
-        args = list(args)
-        proxy = RemoteResult()
-        if self._queue is not None:
-            self._queue.append((args, proxy))
-            return proxy
-        item_id, [res] = self._run([args])
-        _apply(proxy, res, item_id)
-        return proxy
-
-    def _run(self, commands: List[List[str]]) -> Tuple[Optional[str], List[dict]]:
-        """Package the project, spin up a temp notebook to run ``commands``, tear it down, and return
-        the notebook's item id plus the per-command result dicts it reported."""
-        first = commands[0] if commands else []
-        target = self.target or _flag(first, "--target")
-        profiles_dir = self.profiles_dir or _flag(first, "--profiles-dir")
-        project_dir = self.project_dir or _flag(first, "--project-dir") or os.getcwd()
-
-        cfg = resolve_target(project_dir, profiles_dir, target)
-        workspace, lakehouse, host, files_base = onelake_parts(cfg.get("root_path"))
-
-        fabric_token = self._fabric_token or auth.get_fabric_token()
-        storage_token = self._storage_token or auth.get_onelake_token()
-
-        runid = uuid.uuid4().hex[:12]
-        result_path = f"{files_base}/duckrun_remote/{runid}.json"
-        project_b64 = base64.b64encode(zip_project(project_dir, profiles_dir)).decode("ascii")
-        env = self._resolve_env(project_dir)
-        if env:
-            _log(f"forwarding env: {', '.join(sorted(env))}")
-        notebook = build_notebook(runid, project_b64, commands, result_path,
-                                  self._install_target(), env, self.cores)
-
-        ws_id = _resolve_workspace_id(fabric_token, workspace)
-        _log(f"creating temp notebook duckrun-remote-{runid} in workspace {workspace}")
-        result = _execute_notebook(fabric_token=fabric_token, storage_token=storage_token,
-                                   ws_id=ws_id, name=f"duckrun-remote-{runid}",
-                                   notebook=notebook, result_path=result_path)
-
-        # Print whatever the live tail didn't catch (the .log flush is periodic; the result JSON
-        # is authoritative). When nothing streamed — e.g. a fast job — this is the whole log.
-        streamed = result.pop("_streamed_chars", 0)
-        item_id = result.pop("_item_id", None)
-        log_text = result.get("log", "")
-        if len(log_text) > streamed:
-            _print_remote_log(log_text[streamed:])
-        return item_id, result.get("results", [])
-
-
-def _flag(args: List[str], name: str) -> Optional[str]:
-    """The value following ``name`` in ``args``, or None."""
-    for i, a in enumerate(args):
-        if a == name and i + 1 < len(args):
-            return args[i + 1]
-    return None
-
-
-def _apply(proxy: RemoteResult, res: dict, item_id: Optional[str] = None) -> None:
-    proxy.success = bool(res.get("success"))
-    proxy.result = res.get("nodes", [])
-    proxy.item_id = item_id
-
-
 def _print_remote_log(log_text: str) -> None:
-    """Print the notebook's whole captured dbt log (every command), not just a tail.
-
-    The full remote stdout/stderr — every `dbt` command run in the notebook, plus any escaped
-    traceback — is captured in the result JSON. A short tail printed only the *last* command
-    (e.g. `test`), hiding an earlier `build` node's error behind it; surface all of it so CI
-    shows exactly why a remote run failed.
-    """
-    _log("remote dbt log:")
+    """Print the part of the captured remote log the live tail did not catch."""
+    _log("remote log:")
     for line in log_text.splitlines():
         print(line)

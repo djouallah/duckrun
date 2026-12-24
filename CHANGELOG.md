@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Removed
+- **`RemoteRunner` / `RemoteResult`.** It uploaded the whole `profiles.yml` with only bearer tokens
+  taken out: storage keys, `secrets:` entries and the passwords of unrelated profiles went into the
+  notebook. Use `duckrun.workspace(...).run_python(folder, entry=...)` with a small script that calls
+  dbt; the [workspace guide](docs/workspace.md) has the example. `pyyaml` is no longer a core dependency.
+
+### Changed
+- **`run_python` leaves credential files out of a shipped folder**: `.env*`, `*.pem`, `*.key`,
+  `*.pfx`, `*.p12`. Each skipped file is printed.
+
+### Fixed
+- **A microbatch model keeps its whole batch when the session is not in UTC.** The batch filter read a
+  tz-aware `event_time` in the session time zone while dbt's bounds are UTC, so a daily batch run
+  from Brisbane silently lost 10 of its 24 hours.
+- **The merge duplicate-key check works on keys that need quoting.** For a `unique_key` like
+  `Order ID` it was skipped and duplicate source rows were inserted; for `[id, "Line No"]` it checked
+  `id` alone and refused valid batches.
+- **`random()` and `uuid()` in a MERGE's `SET` / `VALUES` run per row.** They were evaluated once and
+  the same value was written to every row.
+
 ## [0.6.4]
 
 ### Fixed

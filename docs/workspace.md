@@ -76,7 +76,25 @@ duckrun.workspace("Prod").deploy("fabric_items", overwrite=True)   # round-trip
 
 ## `run` / `run_python`
 
-`run(name)` executes a deployed notebook or pipeline on Fabric and waits, returning the terminal job status (raising on failure). `name` is the display name with or without extension; a bare name is looked up as a notebook, then a pipeline. Parameters are a pipeline's job, so `run` takes none. `run_python(script, *, lakehouse=None, cores=None, pip=None, env=None, …)` runs a local `.py` file (or a folder with `entry=`) in a throwaway Fabric notebook, streams its output back, and returns a `ScriptResult` (`success`, `returncode`, `log`, `item_id`); it is what [`RemoteRunner`](remote.md) is built on.
+`run(name)` executes a deployed notebook or pipeline on Fabric and waits, returning the terminal job status (raising on failure). `name` is the display name with or without extension; a bare name is looked up as a notebook, then a pipeline. Parameters are a pipeline's job, so `run` takes none. `run_python(script, *, lakehouse=None, cores=None, pip=None, env=None, …)` runs a local `.py` file (or a folder with `entry=`) in a throwaway Fabric notebook, streams its output back, and returns a `ScriptResult` (`success`, `returncode`, `log`, `item_id`). `cores` is 4, 8, 16, 32 or 64; memory scales with it. The notebook is deleted afterwards. `item_id` still names it: Fabric bills a run's compute against that item, so the id joins the run to the Capacity Metrics data.
+
+**A dbt project on Fabric compute.** Ship the project folder with a small script that calls dbt, and it runs next to the lakehouse instead of over your network:
+
+```python
+# my_project/remote_build.py
+import os, sys
+from dbt.cli.main import dbtRunner
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+sys.exit(0 if dbtRunner().invoke(["build", "--profiles-dir", "."]).success else 1)
+```
+
+```python
+res = ws.run_python("my_project", entry="remote_build.py", lakehouse="bronze", cores=8,
+                    pip=["duckrun[dbt]"], env={"WAREHOUSE_PATH": "abfss://…/Tables"})
+res.success
+```
+
+The folder is sent as it is, without `target/`, `dbt_packages/`, `logs/`, `.git/` and credential files (`.env*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`). **A `profiles.yml` in it travels unchanged**, so keep secrets out of it. No OneLake token is needed there: duckrun gets one from the Fabric runtime.
 
 ## `schedule`
 
@@ -84,6 +102,6 @@ duckrun.workspace("Prod").deploy("fabric_items", overwrite=True)   # round-trip
 
 ## Authentication
 
-The same Fabric control-plane token as [remote execution](remote.md): automatic inside a Fabric notebook (`notebookutils`); locally from `FABRIC_TOKEN`, GitHub OIDC, or `az login`. The semantic-model refresh additionally needs a Power BI token (`POWERBI_TOKEN` or `az login --scope https://analysis.windows.net/powerbi/api/.default`). Pass `token=` to inject the Fabric one.
+A Fabric control-plane token: automatic inside a Fabric notebook (`notebookutils`); locally from `FABRIC_TOKEN`, GitHub OIDC, or `az login --scope https://api.fabric.microsoft.com/.default`. `run_python` also reads its log back from OneLake with a storage token (`AZURE_STORAGE_TOKEN`, GitHub OIDC or `az login`). The identity needs item create / delete on the workspace (Admin, Member or Contributor). The semantic-model refresh additionally needs a Power BI token (`POWERBI_TOKEN` or `az login --scope https://analysis.windows.net/powerbi/api/.default`). Pass `token=` to inject the Fabric one.
 
 TMDL-folder semantic models and git-folder workspace CD are out of scope — use [`fabric-cicd`](https://microsoft.github.io/fabric-cicd/) or [`semantic-link-labs`](https://github.com/microsoft/semantic-link-labs).

@@ -1,6 +1,6 @@
 """Bearer-token acquisition for the duckrun connection API — one audience per entry point:
 OneLake storage (``get_onelake_token``), the Fabric control plane (``get_fabric_token``, used by
-``RemoteRunner``), and the Power BI REST API (``get_powerbi_token``, semantic-model refresh).
+``duckrun.workspace()``), and the Power BI REST API (``get_powerbi_token``, semantic-model refresh).
 
 Storage tokens are only minted for ``abfss://`` (OneLake) stores when the caller didn't already
 supply one in ``storage_options``. Every other backend (local / s3 / gcs / az://) authenticates
@@ -31,7 +31,7 @@ from typing import Dict, Optional
 _STORAGE_SCOPE = "https://storage.azure.com/.default"
 
 # Fabric CONTROL-plane scope (api.fabric.microsoft.com) — a *different* audience than storage.
-# Needed only by RemoteRunner (fabric_remote.py) to create/run/delete a temp notebook; a storage
+# Needed by duckrun.workspace() to deploy, run and delete Fabric items; a storage
 # token 401s here. Inside a Fabric notebook the "pbi" audience already covers this API.
 _FABRIC_SCOPE = "https://api.fabric.microsoft.com/.default"
 
@@ -220,7 +220,7 @@ def get_fabric_token() -> str:
     Fabric notebook runtime → ``FABRIC_TOKEN`` env → azure-identity (Azure CLI) in turn.
 
     This is the sibling of :func:`get_onelake_token` for the *control* plane: creating, running and
-    deleting the temporary notebook that ``RemoteRunner`` uses. A storage token cannot call this API,
+    deleting Fabric items (``duckrun.workspace()``). A storage token cannot call this API,
     so it is acquired separately. Raises ``RuntimeError`` with actionable guidance if none is
     available rather than returning a token that would 401 later.
     """
