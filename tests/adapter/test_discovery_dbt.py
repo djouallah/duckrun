@@ -248,3 +248,49 @@ def test_a_located_table_is_readable_by_a_command_that_builds_nothing(project):
     assert _dbt(proj, "run", "-s", "located").success
     _new_process()
     assert _dbt(proj, "show", "-s", "down").success
+
+
+SNAPSHOT_SQL = """{% snapshot snap %}
+{{ config(unique_key='id', strategy='check', check_cols='all', target_schema='main') }}
+select 1 as id, {{ var('v', 1) }} as "Total Amount"
+{% endsnapshot %}
+"""
+
+
+def test_snapshot_with_a_column_that_needs_quoting(project):
+    proj, root = project
+    (proj / "snapshots").mkdir()
+    (proj / "snapshots" / "snap.sql").write_text(SNAPSHOT_SQL, encoding="utf-8")
+    assert _dbt(proj, "snapshot").success
+    assert _dbt(proj, "snapshot", "--vars", "{v: 2}").success
+    rows = duckrun.connect(root, schema="main").sql(
+        'select "Total Amount", dbt_valid_to is null from snap order by 1').fetchall()
+    assert rows == [(1, False), (2, True)]
+
+
+PY_MODEL = """
+def model(dbt, session):
+    dbt.config(materialized='incremental', incremental_strategy='append')
+    if dbt.is_incremental:
+        import os
+        import duckrun
+        if os.environ.get('DISCO_INTERLOPER'):
+            other = duckrun.connect(os.environ['DISCO_PATH'], schema='main', read_only=False)
+            other.sql('insert into py_inc values (100)')
+    return session.sql('select 1 as id')
+"""
+
+
+def test_a_python_append_is_fenced_to_the_version_before_it_ran(project, monkeypatch):
+    """The version was captured after the python model had run, and its append was never fenced."""
+    proj, root = project
+    (proj / "models" / "py_inc.py").write_text(PY_MODEL, encoding="utf-8")
+    assert _dbt(proj, "run", "-s", "py_inc").success
+    _new_process()
+    assert _dbt(proj, "run", "-s", "py_inc").success
+    assert _ids(f"{root}/main/py_inc") == [1, 1]
+    _new_process()
+    monkeypatch.setenv("DISCO_INTERLOPER", "1")
+    res = _dbt(proj, "run", "-s", "py_inc")
+    assert not res.success and "changed since version" in res.result.results[0].message
+    assert _ids(f"{root}/main/py_inc") == [1, 1, 100]

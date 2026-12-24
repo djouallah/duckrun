@@ -96,7 +96,7 @@
     {% endif %}
     {% set source_columns = adapter.get_columns_in_relation(tmp_relation)
                                  | rejectattr('name', 'in', remove_columns) | list %}
-    {% set col_csv = source_columns | map(attribute='name') | join(', ') %}
+    {% set col_csv = source_columns | map(attribute='quoted') | join(', ') %}
 
     {%- set merge_src = api.Relation.create(
           database=target_relation.database,

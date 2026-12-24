@@ -81,7 +81,7 @@
 {% endmacro %}
 
 
-{% macro duckrun__build_delta(model_sql, pre_hooks, post_hooks, is_incremental) %}
+{% macro duckrun__build_delta(model_sql, pre_hooks, post_hooks, is_incremental, delta_state=none) %}
 
   {%- set language = model['language'] -%}
   {%- set p = duckrun__delta_paths() -%}
@@ -94,8 +94,9 @@
        the version (if any writer commits during this build, the optimistic append fails rather than
        appending against a newer version and risking a duplicate), and the plugin gets the "table
        exists" belief for its contradiction guard. read_version is None when the table doesn't exist
-       yet (first run overwrites anyway). --#}
-  {%- set _delta_state = adapter.delta_state(location) -%}
+       yet (first run overwrites anyway). A python model has already run by now (its wrapper stages
+       it), so the wrapper captured the state before that and passes it in as `delta_state`. --#}
+  {%- set _delta_state = delta_state if delta_state is not none else adapter.delta_state(location) -%}
   {%- set read_version = _delta_state['version'] -%}
 
   {#-- Pre-register {{ this }} as a delta_scan view when the Delta table already exists on
@@ -127,8 +128,9 @@
        a concurrent commit since the build started fails it loudly instead of appending a duplicate —
        the automatic append_if_unchanged behavior, no strategy to pick. A plain append of new data
        (no `{{ this }}` read) stays unfenced. A missed match degrades to a plain append (the old
-       behavior), so detection erring low is safe. --#}
-  {%- set reads_self = dbt_believes_exists and language != 'python' and model_sql and (this | string) in model_sql -%}
+       behavior), so detection erring low is safe. A python model can read `dbt.this` in ways its
+       text does not show, so its append is always fenced. --#}
+  {%- set reads_self = dbt_believes_exists and (language == 'python' or (model_sql and (this | string) in model_sql)) -%}
   {#-- Pin the self-reference view to the captured `vB` (delta_scan version => N, requires the
        duckdb-delta version param). This makes the model's `is_incremental()` read of `{{ this }}`
        resolve at EXACTLY the version the write commit will validate OCC against — one snapshot for
