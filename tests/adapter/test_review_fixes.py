@@ -902,3 +902,27 @@ def test_update_and_exclude_columns_together_is_a_compile_error():
 def test_key_set_strips_quotes_like_the_other_key_readers():
     assert Plugin._key_set('"Id"') == {"id"}
     assert Plugin._key_set([' "A" ', "b"]) == {"a", "b"}
+
+
+# ------------------------------------------ merge keys that need quoting
+
+@pytest.mark.parametrize("keys", [["Order ID"], ["id", "Line No"], ['we"ird'], ["Line or Item"]])
+def test_merge_source_keys_reads_back_every_quoted_key(keys):
+    assert engine._merge_source_keys(engine.merge_on_predicate(keys)) == keys
+
+
+def test_merge_guard_sees_a_duplicate_on_a_key_with_a_space():
+    """`\\w+` skipped the key, the guard found nothing to check, and both rows were inserted."""
+    con = duckdb.connect()
+    dup = con.sql('select * from (values (1, 10), (1, 20)) v("Order ID", v)')
+    with pytest.raises(ValueError, match="not unique on the join key"):
+        engine._merge_cardinality_guard(dup, engine.merge_on_predicate("Order ID"),
+                                        [{"clause": "not_matched", "action": "insert_all"}])
+
+
+def test_merge_guard_accepts_a_unique_composite_key_with_a_space():
+    """Only the plain half of the key was seen, so distinct rows were refused as duplicates."""
+    con = duckdb.connect()
+    ok = con.sql('select * from (values (1, 1), (1, 2)) v(id, "Line No")')
+    engine._merge_cardinality_guard(ok, engine.merge_on_predicate(["id", "Line No"]),
+                                    [{"clause": "matched", "action": "update_all"}])

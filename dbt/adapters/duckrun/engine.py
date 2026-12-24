@@ -2252,7 +2252,9 @@ def merge_delta(
 
 
 # Equality pair in a MERGE ON predicate, either order: `source.x = target.y` / `target.y = source.x`.
-_MERGE_EQ_RE = re.compile(r'(?i)(source|target)\.("?)(\w+)\2\s*=\s*(source|target)\.("?)(\w+)\5')
+_MERGE_COL = r'("(?:[^"]|"")+"|\w+)'
+_MERGE_EQ_RE = re.compile(rf'(?i)\b(source|target)\.{_MERGE_COL}\s*=\s*(source|target)\.{_MERGE_COL}')
+_SQL_QUOTED = re.compile(r""""(?:[^"]|"")*"|'(?:[^']|'')*'""")
 
 
 def _merge_source_keys(predicate: str) -> List[str]:
@@ -2262,11 +2264,12 @@ def _merge_source_keys(predicate: str) -> List[str]:
     Returns ``[]`` when the predicate isn't a plain AND-of-equalities — an ``OR`` (or a non-equality
     join) means per-key uniqueness no longer bounds how many source rows can match a target row, so
     we don't guess and skip the guard there (advanced merges with no dbt-strategy equivalent)."""
-    if not predicate or re.search(r'(?i)\bor\b', predicate):
+    if not predicate or re.search(r'(?i)\bor\b', _SQL_QUOTED.sub('""', predicate)):
         return []
     keys: List[str] = []
     for m in _MERGE_EQ_RE.finditer(predicate):
-        lside, lcol, rside, rcol = m.group(1).lower(), m.group(3), m.group(4).lower(), m.group(6)
+        lside, rside = m.group(1).lower(), m.group(3).lower()
+        lcol, rcol = unquote_ident(m.group(2)), unquote_ident(m.group(4))
         if lside == "source" and rside == "target":
             keys.append(lcol)
         elif lside == "target" and rside == "source":
