@@ -798,7 +798,8 @@ def add_columns(path: str, data, names: List[str], *, dt: DeltaTable,
     when given; ``dt`` (loaded at that version) moves to the new version."""
     fields = list(delta_schema(_normalized(data, "add columns"), names).fields)
     try:
-        dt.alter.add_columns(fields, commit_properties=_commit_props(read_version, "ADD COLUMNS"))
+        dt.alter.add_columns(fields, commit_properties=_commit_props(read_version, "ADD COLUMNS"),
+                             post_commithook_properties=cow.COMMIT_HOOKS)
     except CommitFailedError as e:
         raise _refused(e, "add columns", path, read_version) from e
 
@@ -909,7 +910,8 @@ def duckdb_write(cur, path: str, data, mode: str, *, partition_by=None, schema_m
         try:
             dt.create_write_transaction(adds, mode=mode, schema=dt.schema(),
                                         partition_by=table_parts or None,
-                                        commit_properties=_commit_props(read_version, mode.upper()))
+                                        commit_properties=_commit_props(read_version, mode.upper()),
+                                        post_commithook_properties=cow.COMMIT_HOOKS)
         except CommitFailedError as e:
             raise _refused(e, mode, path, read_version) from e
         logger.info(f"{mode}: DuckDB write, delta_rs commit ({len(adds)} file(s))")
@@ -938,7 +940,8 @@ def _create_table(cur, view, path, partition_by, storage_options, row_group_rows
         path, _new_table_schema(cur, view), adds, mode="error", partition_by=parts or None,
         storage_options=storage_options,
         configuration={"delta.checkpointInterval": str(CHECKPOINT_INTERVAL)},
-        commit_properties=_commit_props(None, "CREATE TABLE"))
+        commit_properties=_commit_props(None, "CREATE TABLE"),
+        post_commithook_properties=cow.COMMIT_HOOKS)
     logger.info(f"create: DuckDB write, delta_rs commit (new table, {len(adds)} file(s))")
 
 
@@ -971,7 +974,8 @@ def _replace_table(cur, view, data, dt, path, partition_by, storage_options, rea
             path, _new_table_schema(cur, view, **kept), adds, mode="overwrite",
             partition_by=parts or None, description=description,
             storage_options=storage_options, configuration=conf,
-            commit_properties=_commit_props(read_version, "CREATE OR REPLACE TABLE"))
+            commit_properties=_commit_props(read_version, "CREATE OR REPLACE TABLE"),
+            post_commithook_properties=cow.COMMIT_HOOKS)
     except CommitFailedError as e:
         raise _refused(e, "overwrite", path, read_version) from e
     logger.info(f"overwrite: DuckDB write, delta_rs commit (table redefined, {len(adds)} file(s))")
@@ -1421,7 +1425,7 @@ def persist_docs_to_delta(
     had_relation_docs, had_column_docs = docs_from_dt(dt)
     if relation_docs and relation_docs != had_relation_docs:
         try:
-            dt.alter.set_table_description(relation_docs)
+            dt.alter.set_table_description(relation_docs, post_commithook_properties=cow.COMMIT_HOOKS)
         except Exception as exc:  # best-effort: docs persistence must not fail the build
             logger.debug(f"duckrun: could not set Delta table description at {path!r}: {exc}")
     if column_docs:
@@ -1430,7 +1434,8 @@ def persist_docs_to_delta(
             if col not in existing or not desc or had_column_docs.get(col) == desc:
                 continue
             try:
-                dt.alter.set_column_metadata(col, {_DELTA_COMMENT_KEY: desc})
+                dt.alter.set_column_metadata(col, {_DELTA_COMMENT_KEY: desc},
+                                             post_commithook_properties=cow.COMMIT_HOOKS)
             except Exception as exc:  # best-effort per column
                 logger.debug(f"duckrun: could not set Delta column metadata for {col!r}: {exc}")
 
@@ -1751,7 +1756,8 @@ def create_empty_delta(
 def set_table_properties(path: str, properties: Dict[str, str], *,
                          storage_options: Optional[Dict[str, str]] = None) -> None:
     """Set table properties (delta_rs ``alter.set_table_properties``): one metadata commit."""
-    _delta_table(path, storage_options).alter.set_table_properties(properties)
+    _delta_table(path, storage_options).alter.set_table_properties(
+        properties, post_commithook_properties=cow.COMMIT_HOOKS)
 
 
 def append_if_unchanged(
@@ -2202,7 +2208,7 @@ def restore_to_version(
     ``datetime`` timestamp (delta_rs ``DeltaTable.restore``). This is a new commit on top of history
     — it does not rewrite the log — so it is itself revertible."""
     dt = _delta_table(path, storage_options)
-    dt.restore(target)
+    dt.restore(target, post_commithook_properties=cow.COMMIT_HOOKS)
 
 
 def merge_delta(
@@ -3034,7 +3040,8 @@ def cow_rewrite(cur, path: str, *, where: Optional[str], replaces: Optional[str]
                 dt.create_write_transaction(
                     [], mode="overwrite", schema=dt.schema(),
                     partition_by=list(dt.metadata().partition_columns or []) or None,
-                    commit_properties=_commit_props(read_version, operation))
+                    commit_properties=_commit_props(read_version, operation),
+                    post_commithook_properties=cow.COMMIT_HOOKS)
             except CommitFailedError as e:
                 raise _refused(e, operation.lower(), path, read_version) from e
             return True

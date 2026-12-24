@@ -429,3 +429,35 @@ def test_overwrites_vacuum_once_a_day(tmp_path, monkeypatch):
         stamps[version] = at
         engine.write_delta(path, con.sql(f"select {version} as id"), "overwrite", cur=con)
     assert ran == [3]
+
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_a_failed_log_cleanup_does_not_fail_a_landed_write(tmp_path, monkeypatch, mode):
+    """delta-rs deletes expired log files inside the commit call by default, where a store fault fails
+    a write whose rows are already in; only duckrun's own cleanup, which just warns, may do it."""
+    import os
+
+    import duckdb
+    from deltalake import DeltaTable
+    path = (tmp_path / "t").as_posix()
+    con = duckdb.connect()
+
+    def broken(self):
+        raise OSError("blob does not exist")
+    monkeypatch.setattr(DeltaTable, "cleanup_metadata", broken)
+    monkeypatch.setattr(engine, "_first_commit_of_the_day", lambda dt: True)
+    for i in range(3):
+        engine.write_delta(path, con.sql(f"select {i} as id"), "append", cur=con)
+    DeltaTable(path).create_checkpoint()
+    expired = sorted((tmp_path / "t" / "_delta_log").glob("*.json"))
+    old = time.time() - 60 * 86400
+    for f in expired:
+        os.utime(f, (old, old))
+
+    engine.write_delta(path, con.sql("select 9 as id"), mode, cur=con)
+    assert DeltaTable(path).version() == 3
+    assert all(f.exists() for f in expired)
+
+    monkeypatch.undo()
+    engine._last_cleanup_version.pop(path, None)
+    engine.write_delta(path, con.sql("select 10 as id"), "append", cur=con)
+    assert not any(f.exists() for f in expired[:-1])

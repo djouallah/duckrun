@@ -76,7 +76,8 @@ def purge(cur, dt: DeltaTable, path: str, files: Sequence[str], *, read_version:
                 f"rewrites them first, rows unchanged (delta-rs#5131)")
     try:
         (dt.merge(source=source, predicate=predicate, source_alias="source",
-                  target_alias="target", commit_properties=props)
+                  target_alias="target", commit_properties=props,
+                  post_commithook_properties=cow.COMMIT_HOOKS)
            .when_matched_update(updates={_q(target): f"target.{_q(target)}"})
            .execute())
     except CommitFailedError as e:

@@ -52,6 +52,10 @@ All notable changes to this project will be documented in this file.
 - **The text `'NULL'` in a partition column stays text**; it was stored as a real NULL.
 - **`partition_by: month` works as a bare string**; it was read as `m, o, n, t, h`.
 - **A snapshot works with column names that need quoting**, like `Total Amount`.
+- **A write no longer fails after its rows have landed because an old log file could not be deleted.**
+  delta-rs deleted expired log files inside the commit call, so a storage error there failed the model,
+  and retrying an append duplicated its rows. duckrun already cleans the log after the write, where an
+  error is only a warning; that is now the only cleanup.
 - **An Iceberg session outlives its first token.** It is attached again before the token expires.
 - **Deploying a DirectQuery model whose database is called `data` no longer breaks the server name.**
 - **Catalogs like `sales-eu` and `sales_eu` no longer share one OneLake secret.**

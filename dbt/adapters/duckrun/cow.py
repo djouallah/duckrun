@@ -26,7 +26,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Sequence
 
-from deltalake import CommitProperties, DeltaTable
+from deltalake import CommitProperties, DeltaTable, PostCommitHookProperties
 from deltalake.exceptions import CommitFailedError
 
 from .policy import DATA_PAGE_SIZE_LIMIT, DEFAULT_TARGET_FILE_SIZE, ROW_GROUP_DEFAULT_ROWS
@@ -612,6 +612,13 @@ def check_not_null(cur, table: str, dt: DeltaTable, operation: str,
             raise ValueError(f"{operation} would write {n} NULL(s) into NOT NULL column {name!r}")
 
 
+# Passed to every commit. By default delta-rs deletes expired log files inside the commit call, after
+# the commit has landed, and a store fault there raises: the write is reported failed although its rows
+# are in, and a retried append duplicates them. duckrun cleans the log itself, where a fault only warns
+# (engine._maintain, engine._after_overwrite).
+COMMIT_HOOKS = PostCommitHookProperties(cleanup_expired_logs=False)
+
+
 def commit(dt: DeltaTable, path: str, actions: list, *, read_version: int, operation: str) -> None:
     """Commit ``actions`` as ONE transaction pinned to ``read_version`` (``dt`` must be loaded at
     it) with no rebase: a commit that landed since then fails this one loudly."""
@@ -619,7 +626,8 @@ def commit(dt: DeltaTable, path: str, actions: list, *, read_version: int, opera
         "duckrun.readVersion": str(read_version), "duckrun.operation": operation})
     try:
         dt.create_write_transaction(actions, mode="append", schema=dt.schema(),
-                                    commit_properties=props)
+                                    commit_properties=props,
+                                    post_commithook_properties=COMMIT_HOOKS)
     except CommitFailedError as e:
         raise CommitFailedError(
             f"{operation.lower()}: table '{path}' changed since version {read_version} "
