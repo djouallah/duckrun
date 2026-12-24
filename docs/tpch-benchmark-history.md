@@ -80,3 +80,4 @@ dispatch), newest at the bottom. Written by the `tpch-stress` job; the live scor
 | 2026-11-27 | [#136](https://github.com/djouallah/duckrun/actions/runs/45950120714) | 4a5dbb1 | 2.0.1 | 1.7.0 | 10 | 4 | 69.6s | 19.6s | ✅ |
 | 2026-11-27 | [#137](https://github.com/djouallah/duckrun/actions/runs/45954555597) | 4adad1e | 2.0.1 | 1.7.0 | 10 | 4 | 63.9s | 16.6s | ✅ |
 | 2026-11-30 | [#138](https://github.com/djouallah/duckrun/actions/runs/46348488712) | 6609f53 | 2.0.1 | 1.7.0 | 10 | 4 | 66.6s | 19.9s | ✅ |
+| 2026-12-24 | [#139](https://github.com/djouallah/duckrun/actions/runs/51569959443) | 94ad728 | 2.0.1 | 1.7.0 | 10 | 4 | 68.2s | 16.3s | ✅ |
