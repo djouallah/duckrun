@@ -28,7 +28,6 @@ from typing import Dict, List, Optional, Sequence
 
 from deltalake import CommitProperties, DeltaTable
 from deltalake.exceptions import CommitFailedError
-from deltalake.transaction import AddAction, RemoveAction
 
 from .policy import DATA_PAGE_SIZE_LIMIT, DEFAULT_TARGET_FILE_SIZE, ROW_GROUP_DEFAULT_ROWS
 
@@ -488,7 +487,7 @@ def write_files(cur, table: str, loc: str, *, order_by: Optional[str] = None,
                 configuration: Optional[Dict[str, Optional[str]]] = None,
                 mapping: Optional[Dict[str, tuple]] = None,
                 not_null: Sequence[str] = (), operation: str = "WRITE",
-                data_change: bool = True) -> List[AddAction]:
+                data_change: bool = True) -> list:
     """Write DuckDB table ``table`` under ``loc`` with ONE ``COPY`` in the fixed read layout and
     return one ``AddAction`` per non-empty file. ``partition_by`` columns go into the hive
     directories (DuckDB's ``PARTITION_BY``), not the files, as Delta expects. Nothing is committed
@@ -501,6 +500,8 @@ def write_files(cur, table: str, loc: str, *, order_by: Optional[str] = None,
     position (:data:`FILE_COL` / :data:`ROW_COL`) keep it, so a rewrite does not scramble the
     order the table was written in (rows without one, a MERGE's inserts, go last). Those position
     columns are never written."""
+    from deltalake.transaction import AddAction
+
     partition_by = list(partition_by or [])
     desc = cur.execute(f"DESCRIBE {table}").fetchall()
     hidden = [r[0] for r in desc if r[0] in _HIDDEN]
@@ -544,7 +545,7 @@ def write_files(cur, table: str, loc: str, *, order_by: Optional[str] = None,
                     raise ValueError(f"{operation} would write {st['null_count']} NULL(s) into "
                                      f"NOT NULL column {keys[key]!r}")
     now_ms = int(time.time() * 1000)
-    adds: List[AddAction] = []
+    adds = []
     for filename, count, size, _footer, colstats, *rest in rows:
         if not count:
             _remove_quietly(filename)
@@ -558,7 +559,7 @@ def write_files(cur, table: str, loc: str, *, order_by: Optional[str] = None,
 
 
 def removes_for(cur, dt: DeltaTable, filenames: Sequence[str],
-                data_change: bool = True) -> List[RemoveAction]:
+                data_change: bool = True) -> list:
     """``RemoveAction`` for each live data file named in ``filenames`` (full paths, as
     ``delta_scan(..., filename = true)`` reports them), matched on the whole path under the table
     root — not the file name alone: Spark writes the same file name into every partition folder. A
@@ -569,6 +570,9 @@ def removes_for(cur, dt: DeltaTable, filenames: Sequence[str],
     path — or a partition value with a character the encoding touches (a space, ``%``, ``:``, so
     every timestamp partition) is encoded twice, matches no file, and the file stays live."""
     from urllib.parse import unquote
+    # Imported here, not at module level: a deltalake older than 1.6.4 has no RemoveAction, and the
+    # import error would hide _runtime's "upgrade and restart the kernel" message.
+    from deltalake.transaction import RemoveAction
 
     by_name: Dict[str, list] = {}
     add_actions = dt.get_add_actions(flatten=False)  # noqa: F841 - read below by DuckDB's replacement scan
