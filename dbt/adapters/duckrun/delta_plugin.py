@@ -179,7 +179,7 @@ class Plugin(BasePlugin):
         path = target_config.location.path
         cfg = target_config.config or {}
 
-        partition_by = cfg.get("partition_by")
+        partition_by = cfg["partition_by"] = self._partition_config(cfg.get("partition_by"))
         # Per-model write geometry (both optional; None = the fixed defaults). Explicit ceilings
         # like sort_by/partition_by: duckrun-only configs upstream parses and ignores. Validated
         # loudly HERE, before any Delta access, so a typo fails the model cleanly.
@@ -444,6 +444,15 @@ class Plugin(BasePlugin):
         rg = _pos_int("max_row_group_size")
         mb = _pos_int("target_file_size_mb")
         return rg, (mb * 1024 * 1024 if mb is not None else None)
+
+    @staticmethod
+    def _partition_config(value):
+        """``partition_by`` as a list: YAML allows a bare ``partition_by: month`` (or ``"a, b"``),
+        which would otherwise be read letter by letter. None when unset."""
+        if not value:
+            return None
+        names = value.split(",") if isinstance(value, str) else value
+        return [engine.unquote_ident(c) for c in names if str(c).strip()] or None
 
     @staticmethod
     def _timestamp_ntz_config(cfg):

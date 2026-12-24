@@ -656,3 +656,14 @@ def test_microbatch_keeps_the_whole_utc_window_off_utc(tmp_path, zone):
     }))
     ids = [r[0] for r in con.sql(f"select id from delta_scan('{path}') order by id").fetchall()]
     assert ids == [-1, *range(24)]
+
+
+@pytest.mark.parametrize("value, expected", [("month", ["month"]), ("month, region", ["month", "region"]),
+                                             (["month"], ["month"])])
+def test_partition_by_accepts_a_bare_string(tmp_path, value, expected):
+    path = (tmp_path / "t").as_posix()
+    con = duckdb.connect()
+    con.execute("create view model as select 1 as id, 202601 as month, 'eu' as region")
+    _store_plugin(con).store(_store_target_config(path, "model", {
+        "incremental": False, "full_refresh": False, "partition_by": value}))
+    assert DeltaTable(path).metadata().partition_columns == expected
