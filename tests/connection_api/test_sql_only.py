@@ -686,3 +686,40 @@ def test_delta_write_inside_explicit_transaction_is_rejected(w):
         w.sql("INSERT INTO t VALUES (2)")
     w.sql("ROLLBACK")
     assert [r[0] for r in w.sql("select id from t").fetchall()] == [1]   # the write never landed
+
+
+# ── MERGE values run per row
+
+def test_merge_volatile_values_differ_per_row(w):
+    """`random()` / `uuid()` in SET and VALUES were evaluated once and written to every row."""
+    w.sql("CREATE TABLE vol AS SELECT i AS id, 0.0::double AS r, '' AS u FROM range(50) t(i)")
+    w.sql("MERGE INTO vol USING (select i as id from range(100) t(i)) s ON vol.id = s.id "
+          "WHEN MATCHED THEN UPDATE SET r = random(), u = uuid()::varchar "
+          "WHEN NOT MATCHED THEN INSERT (id, r, u) VALUES (s.id, random(), uuid()::varchar)")
+    for part in ("id < 50", "id >= 50"):
+        n, r, u = w.sql(f"select count(*), count(distinct r), count(distinct u) from vol "
+                        f"where {part}").fetchall()[0]
+        assert n == 50 and r > 1 and u == 50, (part, n, r, u)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("coalesce((select max(id) from ref), 0)", 7),               # inside a call
+    ("cast((select sum(d) from ref) as integer)", 5),            # inner type has no literal form
+    ("source.id + (select max(id) from ref)", 8),                # next to a source column
+])
+def test_merge_value_with_an_uncorrelated_subquery_still_works(w, value, expected):
+    w.sql("CREATE TABLE ref AS SELECT 7 AS id, 5.0::decimal(5,1) AS d")
+    w.sql("CREATE TABLE m AS SELECT 1 AS id, 0 AS v")
+    w.sql(f"MERGE INTO m USING (select 1 as id) s ON target.id = source.id "
+          f"WHEN MATCHED THEN UPDATE SET v = {value}")
+    assert w.sql("select v from m").fetchall() == [(expected,)]
+
+
+def test_merge_value_subquery_next_to_a_volatile_call(w):
+    """The subquery is folded, the volatile part still runs per row."""
+    w.sql("CREATE TABLE ref AS SELECT 7 AS id")
+    w.sql("CREATE TABLE m AS SELECT i AS id, 0.0::double AS v FROM range(50) t(i)")
+    w.sql("MERGE INTO m USING (select i as id from range(50) t(i)) s ON target.id = source.id "
+          "WHEN MATCHED THEN UPDATE SET v = (select max(id) from ref) + random()")
+    lo, hi, n = w.sql("select min(v), max(v), count(distinct v) from m").fetchall()[0]
+    assert 7 <= lo and hi < 8 and n > 1

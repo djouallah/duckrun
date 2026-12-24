@@ -1168,11 +1168,12 @@ def validate_merge_condition(condition: str) -> None:
 
 
 # ── Constant-folding of MERGE expressions ──────────────────────────────────────────────────────────
-# Any subexpression of a MERGE ON/WHEN predicate or UPDATE/INSERT value that references NEITHER `target`
-# NOR `source` is constant with respect to the merge, so it is evaluated in DuckDB up front and the typed
-# literal spliced in. Built for delta_rs's datafusion merge (no DuckDB function library, no subqueries);
-# DuckDB runs every MERGE since 0.6.0, so it is now result-neutral. A subexpression we can't evaluate or
-# serialize is left untouched.
+# A subexpression that references NEITHER `target` NOR `source` can be evaluated in DuckDB up front and
+# its typed literal spliced in. One we can't evaluate or serialize is left untouched. Two uses:
+#   * predicates (ON / WHEN … AND): folded whole. The copy-on-write MERGE evaluates them in several
+#     statements, which must agree, so `random() < 0.5` is drawn once.
+#   * values (SET / VALUES): only what holds an uncorrelated subquery, which a MERGE value cannot
+#     carry. Everything else runs in the MERGE itself, so `random()` / `uuid()` differ per row.
 _IDENT_CALL = re.compile(r"[A-Za-z_]\w*\s*\(")
 _MERGE_REL_REF = re.compile(r'(?i)(?<![\w."])(?:target|source)\s*\.')
 
@@ -1236,12 +1237,38 @@ def _try_literal(expr: str, cur) -> Optional[str]:
     return _sql_literal(val, typ)
 
 
-def _fold_const(expr: Optional[str], cur) -> Optional[str]:
-    """Replace every maximal ``target``/``source``-free subexpression of a MERGE value/predicate with its
-    DuckDB-evaluated literal. Correlated / column-bearing parts are left as written."""
+_SUBQUERY_UNIT = re.compile(r"\(\s*(?:select|with|from|values)\b", re.I)
+_CALL_NAME = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def _volatile_functions(cur) -> set:
+    """DuckDB's functions that return a new value per row (``random``, ``uuid``, ``nextval``, …)."""
+    return {r[0].lower() for r in cur.execute(
+        "SELECT DISTINCT function_name FROM duckdb_functions() WHERE stability = 'VOLATILE'"
+    ).fetchall()}
+
+
+def _folds_as_value(unit: str, volatile: set) -> bool:
+    """Whether a constant part of a MERGE value is folded: a subquery itself, or an expression that
+    holds one and calls nothing volatile (that part must still run per row)."""
+    blanked = _blank_string_literals(unit)
+    if _SUBQUERY_UNIT.match(blanked) and _match_paren(blanked, 0) == len(blanked) - 1:
+        return True
+    return bool(_SUBQUERY_UNIT.search(blanked)) and not any(
+        name.lower() in volatile for name in _CALL_NAME.findall(blanked))
+
+
+def _fold_const(expr: Optional[str], cur, value: bool = False) -> Optional[str]:
+    """Replace every maximal ``target``/``source``-free subexpression of a MERGE predicate with its
+    DuckDB-evaluated literal; for a ``value`` only those :func:`_folds_as_value` accepts. Correlated /
+    column-bearing parts are left as written."""
     if expr is None or cur is None:
         return expr
-    if not _refs_merge_rel(expr):                       # whole expression is constant
+    if value:
+        if not _SUBQUERY_UNIT.search(_blank_string_literals(expr)):
+            return expr
+        volatile = _volatile_functions(cur)
+    if not _refs_merge_rel(expr) and (not value or _folds_as_value(expr.strip(), volatile)):
         lit = _try_literal(expr, cur)
         if lit is not None:
             return lit
@@ -1259,7 +1286,7 @@ def _fold_const(expr: Optional[str], cur) -> Optional[str]:
         if close == -1:
             out.append(expr[i]); i += 1; continue
         unit = expr[i:close + 1]
-        if not _refs_merge_rel(unit):
+        if not _refs_merge_rel(unit) and (not value or _folds_as_value(unit, volatile)):
             lit = _try_literal(unit, cur)
             if lit is not None:
                 out.append(lit); i = close + 1; continue
@@ -1301,17 +1328,16 @@ def _reject_unplannable_merge_value(exprs_text: str, ctx: str) -> None:
 
 
 def _fold_value(expr: str, cur, ctx: str) -> str:
-    """Constant-fold one MERGE value expression in DuckDB, then fail loud on what is still refused
+    """Fold one MERGE value expression's uncorrelated subqueries, then fail loud on what is still refused
     (a surviving = correlated subquery, or DEFAULT)."""
-    folded = _fold_const(expr.strip(), cur) if cur is not None else expr.strip()
+    folded = _fold_const(expr.strip(), cur, value=True) if cur is not None else expr.strip()
     _reject_unplannable_merge_value(folded, ctx)
     return folded
 
 
 def _parse_set_exprs(assign: str, cur=None) -> dict:
-    """``{col: expr}`` for a ``UPDATE SET col = <expr>, …`` clause. Each expression is constant-folded in
-    DuckDB (see _fold_const); a plain ``source.col`` copy or a column-bearing expression like
-    ``source.qty + 1`` is left as written."""
+    """``{col: expr}`` for a ``UPDATE SET col = <expr>, …`` clause. Uncorrelated subqueries are folded
+    in DuckDB (see _fold_const); everything else is left as written."""
     updates: dict = {}
     for a in _split_top_level_commas(assign):
         col, sep, expr = a.partition("=")
