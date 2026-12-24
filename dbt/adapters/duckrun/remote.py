@@ -328,18 +328,3 @@ def has_delta_log(table_url: str, storage_options) -> bool:
         return False  # no _delta_log → not a Delta table
     resp.raise_for_status()
     return bool(resp.json().get("paths", []))
-
-
-def file_exists(file_url: str, storage_options) -> bool:
-    """True if a single file exists on a OneLake/ADLS store (a HEAD on the DFS path). Used by the
-    ``overwrite=False`` guard in ``conn.copy`` — one HEAD, rather than a DuckDB glob."""
-    token = bearer_token(storage_options)
-    if not token:
-        return False
-    filesystem, host, path = _parse_abfss(file_url)
-    resp = _dfs_request(
-        "HEAD", f"https://{host}/{filesystem}/{path}",
-        {"Authorization": f"Bearer {token}", "x-ms-version": _DFS_API_VERSION},
-        timeout=30,
-    )
-    return resp.status_code == 200

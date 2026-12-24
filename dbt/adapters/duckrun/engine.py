@@ -1511,13 +1511,6 @@ def table_version(path: str, storage_options: Optional[Dict[str, str]] = None,
     return (dt if dt is not None else _delta_table(path, storage_options)).version()
 
 
-def table_history(path: str, storage_options: Optional[Dict[str, str]] = None,
-                  limit: Optional[int] = None) -> List[Dict]:
-    """Delta commit history (delta_rs ``DeltaTable.history``) — newest first; each entry is a dict
-    with ``version``, ``timestamp``, ``operation``, etc. ``limit`` caps how many commits are read."""
-    return list(_delta_table(path, storage_options).history(limit))
-
-
 def convert_to_delta(path: str, storage_options: Optional[Dict[str, str]] = None,
                      *, partition_by=None, mode: str = "error") -> None:
     """Write a Delta ``_delta_log`` over an existing parquet directory IN PLACE (delta-rs

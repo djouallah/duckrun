@@ -301,9 +301,6 @@ _INSERT_SCHEMA_EVOLUTION = re.compile(
 _DELETE = re.compile(
     r"\s*delete\s+from\s+(?P<rel>.+?)(?:\s+where\s+(?P<where>.+))?\s*;?\s*", re.I | re.S
 )
-# A predicate that references ANOTHER table via subquery (`… in (select … from other)`). Unused:
-# DELETE/UPDATE are copy-on-write in DuckDB now, which evaluates subqueries (see _delete).
-_PREDICATE_SUBQUERY = re.compile(r"\(\s*select\b", re.I)
 # Capture only the relation and the whole post-SET body; the SET/WHERE boundary is located
 # structurally in _update via _find_top_level (_TOP_WHERE), NOT by regex — a string literal in the
 # SET list that contains the word `where` (`set note = 'apply where needed'`) would otherwise
@@ -965,39 +962,6 @@ def _rewrite_qualifiers(s: str, mapping) -> str:
                     out.append(canon + ".")
                     i = m.end()
                     continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _strip_qualifiers(s: str, names) -> str:
-    """Drop a leading ``<name>.`` table qualifier (for each identifier in ``names``, case-insensitive)
-    from the column references in ``s``, leaving string literals and quoted identifiers untouched.
-
-    A user may qualify a column with the target's own name — ``UPDATE t SET c = t.c WHERE t.k > 0`` /
-    ``DELETE FROM t WHERE t.k > 0`` — which DuckDB tolerates, but delta_rs's old UPDATE/DELETE expression
-    context bound bare column names only. Unused since DELETE/UPDATE went copy-on-write (the scan
-    is aliased to the target's name, so the qualifier resolves)."""
-    keep = {n.lower() for n in names if n}
-    out, i, n, quote = [], 0, len(s), None
-    while i < n:
-        ch = s[i]
-        if quote:
-            out.append(ch)
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-            i += 1
-            continue
-        if not (i and (s[i - 1].isalnum() or s[i - 1] == "_")):  # only at an identifier boundary
-            m = _QUALIFIER.match(s, i)
-            if m and m.group(1).lower() in keep:
-                i = m.end()  # drop the "<name>." — the bare column that follows stays
-                continue
         out.append(ch)
         i += 1
     return "".join(out)
