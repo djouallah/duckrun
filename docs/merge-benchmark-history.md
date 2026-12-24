@@ -76,3 +76,4 @@ dispatch), newest at the bottom. Written by the `merge-spill` job; the live scor
 | 2026-11-27 | [#136](https://github.com/djouallah/duckrun/actions/runs/45950120714) | 4a5dbb1 | 2.0.1 | 1.7.0 | 10.0 | 60.0M | 14,101 MB | 889s | ✅ |
 | 2026-11-27 | [#137](https://github.com/djouallah/duckrun/actions/runs/45954555597) | 4adad1e | 2.0.1 | 1.7.0 | 10.0 | 60.0M | 13,884 MB | 835s | ✅ |
 | 2026-11-30 | [#138](https://github.com/djouallah/duckrun/actions/runs/46348488712) | 6609f53 | 2.0.1 | 1.7.0 | 10.0 | 60.0M | 13,817 MB | 718s | ✅ |
+| 2026-12-24 | [#12](https://github.com/djouallah/duckrun/actions/runs/51558388100) | 8e1cd23 | 2.0.1 | 1.7.0 | 10.0 | 60.0M | 13,476 MB | 607s | ✅ |
