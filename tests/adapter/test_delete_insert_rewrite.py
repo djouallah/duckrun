@@ -667,3 +667,71 @@ def test_partition_by_accepts_a_bare_string(tmp_path, value, expected):
     _store_plugin(con).store(_store_target_config(path, "model", {
         "incremental": False, "full_refresh": False, "partition_by": value}))
     assert DeltaTable(path).metadata().partition_columns == expected
+
+
+def _month_table(cur, path, months=3, rows=10):
+    """One file per month: ids m*100 .. m*100+rows-1."""
+    for m in range(months):
+        engine.write_delta(path, cur.sql(f"select {m} * 100 + i as id, {m} as month, 'old' as v "
+                                         f"from range({rows}) t(i)"), "append", cur=cur)
+
+
+def test_delete_insert_rewrites_only_the_files_holding_a_batch_key(cur, tmp_path):
+    path = (tmp_path / "t").as_posix()
+    _month_table(cur, path)
+    before, version = _files(path), DeltaTable(path).version()
+    cur.execute("create or replace temp view batch as select * from "
+                "(values (101, 1, 'new'), (101, 1, 'twice'), (999, 9, 'new')) b(id, month, v)")
+    _plugin()._store_delete_insert(path, cur, "batch", "id", None, read_version=version)
+    after = _files(path)
+    assert len(before - after) == 1, "only the file with id 101 is rewritten"
+    assert DeltaTable(path).version() == version + 1, "one commit"
+    rows = cur.sql(f"select id, v from delta_scan('{path}') where v <> 'old' order by all").fetchall()
+    assert rows == [(101, "new"), (101, "twice"), (999, "new")]
+    assert cur.sql(f"select count(*) from delta_scan('{path}') where v = 'old'").fetchall() == [(29,)]
+
+
+def test_delete_insert_of_new_keys_rewrites_nothing(cur, tmp_path):
+    path = (tmp_path / "t").as_posix()
+    _month_table(cur, path)
+    before = _files(path)
+    cur.execute("create or replace temp view batch as select 500 as id, 5 as month, 'new' as v")
+    _plugin()._store_delete_insert(path, cur, "batch", "id", None)
+    assert before < _files(path)
+
+
+def test_delete_insert_null_keys_and_predicates_keep_their_meaning(cur, tmp_path):
+    """A NULL key matches nothing, and a matched row an incremental predicate spares stays."""
+    path = (tmp_path / "t").as_posix()
+    engine.write_delta(path, cur.sql("select * from (values (1, 1, 'old'), (2, 2, 'old'), (null, 1, 'old')) "
+                                     "t(id, month, v)"), "overwrite", cur=cur)
+    cur.execute("create or replace temp view batch as select * from "
+                "(values (1, 1, 'new'), (2, 2, 'new'), (null, 1, 'new')) b(id, month, v)")
+    _plugin()._store_delete_insert(path, cur, "batch", "id", None,
+                                   incremental_predicates=["DBT_INTERNAL_DEST.month = 1"])
+    rows = cur.sql(f"select id, v from delta_scan('{path}') order by all").fetchall()
+    assert sorted(rows, key=repr) == sorted(
+        [(1, "new"), (2, "old"), (2, "new"), (None, "old"), (None, "new")], key=repr)
+
+
+def test_delete_insert_still_works_on_a_change_data_feed_table(cur, tmp_path):
+    """A file by file rewrite is refused there; the whole-table overwrite it always did is not."""
+    path = (tmp_path / "t").as_posix()
+    _month_table(cur, path, months=2)
+    engine.set_table_properties(path, {"delta.enableChangeDataFeed": "true"})
+    cur.execute("create or replace temp view batch as select 101 as id, 1 as month, 'new' as v")
+    _plugin()._store_delete_insert(path, cur, "batch", "id", None)
+    assert cur.sql(f"select v, count(*) from delta_scan('{path}') group by v order by v"
+                   ).fetchall() == [("new", 1), ("old", 19)]
+
+
+def test_delete_insert_evaluates_the_model_once(cur, tmp_path):
+    """The delete and the insert must see the same batch, or a nondeterministic model leaves old rows
+    next to new ones."""
+    path = (tmp_path / "t").as_posix()
+    engine.write_delta(path, cur.sql("select i as id, 'old' as v from range(1000) t(i)"), "overwrite", cur=cur)
+    cur.execute("create or replace temp view batch as "
+                "select distinct cast(floor(random() * 1000) as bigint) as id, 'new' as v from range(500)")
+    _plugin()._store_delete_insert(path, cur, "batch", "id", None)
+    total, ids = cur.sql(f"select count(*), count(distinct id) from delta_scan('{path}')").fetchall()[0]
+    assert total == ids == 1000

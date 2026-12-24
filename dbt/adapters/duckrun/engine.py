@@ -423,24 +423,22 @@ def configure_duckdb_session(con) -> None:
     _work = "/home/trusted-service-user/work"
     on_fabric = os.path.isdir(_work)
     spill_dir = os.path.join(_work if on_fabric else os.getcwd(), ".duckrun_spill")
-    try:
-        os.makedirs(spill_dir, exist_ok=True)
-        if on_fabric:
-            os.environ.setdefault("TMPDIR", spill_dir)  # delta_rs + tempfile off the tiny /tmp
-    except Exception:  # best-effort: never abort connection setup over a spill dir
-        pass
-    # An in-memory DuckDB defaults to an empty temp_directory and then *cannot* spill; give it one so
-    # the session's pinned memory_limit degrades to disk instead of erroring. Respect an explicit
-    # temp_directory (a file-backed DB, or a user override).
+    # Respect an explicit temp_directory (a file-backed DB, or a user override). DuckDB's own default
+    # is `.tmp` under the working directory: fine off Fabric, but there it is the small overlay disk.
     try:
         tmp = con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0]
     except Exception:  # best-effort: if we can't read it, skip overriding rather than guess
         tmp = "skip"  # couldn't read it; don't risk overriding
-    if not tmp:
-        try:
+    use_spill_dir = not tmp or (on_fabric and tmp == ".tmp")
+    try:
+        if on_fabric or use_spill_dir:
+            os.makedirs(spill_dir, exist_ok=True)
+        if on_fabric:
+            os.environ.setdefault("TMPDIR", spill_dir)  # delta_rs + tempfile off the tiny /tmp
+        if use_spill_dir:
             con.execute(f"SET temp_directory='{spill_dir}'")
-        except Exception:  # best-effort spill dir: failure just leaves the default in place
-            pass
+    except Exception:  # best-effort spill dir: failure just leaves the default in place
+        pass
 
 
 def read_memory_limit(con) -> Optional[str]:
@@ -1040,14 +1038,26 @@ def rewrite_columns(cur, path: str, *, dt: DeltaTable, read_version: int, drop: 
     _after_overwrite(path, storage_options)
 
 
+def _first_commit_of_the_day(dt: DeltaTable) -> bool:
+    """Whether the commit before HEAD was made on an earlier UTC day. False on a fresh table (one
+    commit): it has no prior version to reclaim."""
+    stamps = [h.get("timestamp") for h in dt.history(limit=2)]
+    if len(stamps) < 2:
+        return False
+    if None in stamps:
+        return True
+    day_ms = 24 * 3600 * 1000
+    return stamps[1] // day_ms < stamps[0] // day_ms
+
+
 def _after_overwrite(path: str, storage_options: Optional[Dict[str, str]]) -> None:
     """Housekeeping after a whole-table overwrite, never fatal (same contract as :func:`_maintain`):
     the overwrite has already landed, so a store fault while reclaiming old versions must not report
-    it failed."""
+    it failed. Vacuum lists the whole table folder, so it runs on the first overwrite of a UTC day: the
+    commit before this one tells (delta-rs logs no vacuum that found nothing to delete)."""
     try:
         dt = _delta_table(path, storage_options)
-        # A fresh table (this overwrite created v0) has no prior versions to reclaim.
-        if dt.version() > 0:
+        if _first_commit_of_the_day(dt):
             dt.vacuum(dry_run=False)  # safe default 168h retention (no concurrent reader broken)
             dt.cleanup_metadata()
     except Exception as e:
@@ -1057,11 +1067,13 @@ def _after_overwrite(path: str, storage_options: Optional[Dict[str, str]]) -> No
 def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
                  storage_options: Optional[Dict[str, str]] = None,
                  row_group_rows: Optional[int] = None,
-                 target_file_size: Optional[int] = None, operation: str = "REPLACE WHERE") -> None:
+                 target_file_size: Optional[int] = None, operation: str = "REPLACE WHERE",
+                 alias: str = "", covers: bool = True) -> None:
     """``replaceWhere`` in DuckDB, as ONE fenced commit: the rows where ``predicate`` (DuckDB SQL
-    over the table's columns) is true are replaced by ``data``. Every row of ``data`` must satisfy
-    the predicate. The touched files' other rows are rewritten (order kept); the new rows are
-    written; the commit adds both and removes the touched files."""
+    over the table's columns, qualified with ``alias`` when given) is true are replaced by ``data``.
+    With ``covers`` every row of ``data`` must satisfy the predicate. The touched files' other rows
+    are rewritten (order kept); the new rows are written; the commit adds both and removes the touched
+    files."""
     cur, data, owned = _write_source(cur, data, storage_options)
     view = tmp_name("rwsrc", path)
     new, touched, kept = tmp_name("rwnew", path), tmp_name("rwfiles", path), tmp_name("rwkept", path)
@@ -1075,7 +1087,7 @@ def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
         projection = _project_to_table(cur, data, dt, path, op=operation.lower())
         cur.execute(f'CREATE OR REPLACE TEMP TABLE "{new}" AS SELECT {projection} FROM "{view}"')
         outside = cur.execute(f'SELECT count(*) FROM "{new}" WHERE ({predicate}) IS NOT TRUE'
-                              ).fetchall()[0][0]
+                              ).fetchall()[0][0] if covers else 0
         if outside:
             raise ValueError(f"{operation}: {outside} row(s) of the new data do not match the "
                              f"predicate ({predicate}); nothing written")
@@ -1089,7 +1101,7 @@ def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
                       mapping=cow.column_mapping(dt), operation=operation)
         fcol = quote_ident(cow.FILE_COL)
         while True:
-            scan = cow.scan(path, read_version)
+            scan = cow.scan(path, read_version, alias)
             cur.execute(f'CREATE OR REPLACE TEMP TABLE "{touched}" AS '
                         f"SELECT DISTINCT {fcol} AS f FROM {scan} WHERE ({predicate}) IS TRUE")
             gone = [r[0] for r in cur.execute(f'SELECT f FROM "{touched}"').fetchall()]
@@ -1104,7 +1116,8 @@ def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
                                not_null=[f.name for f in dt.schema().fields if not f.nullable],
                                **common)
         if gone:
-            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{kept}" AS SELECT *, {cow.with_position()} '
+            pos = cow.with_position(f"{quote_ident(alias)}." if alias else "")
+            cur.execute(f'CREATE OR REPLACE TEMP TABLE "{kept}" AS SELECT *, {pos} '
                         f'FROM {scan} WHERE {fcol} IN (SELECT f FROM "{touched}") '
                         f"AND ({predicate}) IS NOT TRUE")
             adds += cow.write_files(cur, f'"{kept}"', path, **common)
@@ -1400,12 +1413,13 @@ def persist_docs_to_delta(
     survive across processes (a later ``dbt docs generate`` runs in a fresh DuckDB and rebuilds
     the views from disk — see ``read_delta_docs`` / view registration). Table description via
     ``alter.set_table_description``; column descriptions via per-field ``alter.set_column_metadata``
-    under ``_DELTA_COMMENT_KEY``. Best-effort and idempotent; a docs-only failure must never fail
-    the model build."""
+    under ``_DELTA_COMMENT_KEY``. Each is a commit, so text the table already carries is skipped.
+    Best-effort and idempotent; a docs-only failure must never fail the model build."""
     if not relation_docs and not column_docs:
         return
     dt = _delta_table(path, storage_options)
-    if relation_docs:
+    had_relation_docs, had_column_docs = docs_from_dt(dt)
+    if relation_docs and relation_docs != had_relation_docs:
         try:
             dt.alter.set_table_description(relation_docs)
         except Exception as exc:  # best-effort: docs persistence must not fail the build
@@ -1413,7 +1427,7 @@ def persist_docs_to_delta(
     if column_docs:
         existing = {f.name for f in dt.schema().fields}
         for col, desc in column_docs.items():
-            if col not in existing or not desc:
+            if col not in existing or not desc or had_column_docs.get(col) == desc:
                 continue
             try:
                 dt.alter.set_column_metadata(col, {_DELTA_COMMENT_KEY: desc})
@@ -1559,8 +1573,8 @@ def _maintain(cur, path: str, storage_options: Optional[Dict[str, str]] = None, 
     """Best-effort post-write upkeep shared by the append / merge / delete+insert paths: compact
     small files when the byte debt is worth it, then (only if a compaction happened) vacuum, and —
     on its own log-growth gate — clean up expired log entries. Without it a table written on every
-    run fragments into small files and keeps old versions forever. (The overwrite path vacuums
-    unconditionally instead and does not use this.)
+    run fragments into small files and keeps old versions forever. (The overwrite path vacuums once a
+    day instead and does not use this, see :func:`_after_overwrite`.)
 
     NEVER fatal. It runs *after* the data has already committed, so a lost maintenance commit (a
     compaction that races a concurrent writer) must not fail the model — the durable outcome the
@@ -1652,7 +1666,7 @@ def write_delta(
     Materialize ``data`` (a DuckDB relation, or an Arrow / pandas object DuckDB wraps) to Delta and
     maintain it: DuckDB writes the parquet files (``duckdb_write``), delta-rs commits them.
 
-      - overwrite: write, then vacuum (safe 7-day default) + cleanup_metadata
+      - overwrite: write, then vacuum (safe 7-day default) + cleanup_metadata, once a day
       - append:    write, then best-effort compact/vacuum/cleanup on the byte trigger (``_maintain``)
       - ignore:    write only if the table does not already exist
 
@@ -1814,11 +1828,17 @@ def overwrite_if_unchanged(
     target_file_size: Optional[int] = None,
     timestamp_ntz: Optional[bool] = None,
     existing_dt: Optional[DeltaTable] = None,
+    delete_condition: Optional[str] = None,
+    alias: str = "",
 ) -> None:
     """Optimistic FULL-TABLE overwrite: replace every row with ``data`` only if the table version
     has not moved since we read it — otherwise refuse with ``CommitFailedError``. The overwrite
     sibling of :func:`append_if_unchanged`, for the read-whole-table -> recompute -> write-it-back
     pattern.
+
+    With ``delete_condition`` (SQL over the table as ``alias``) it is dbt's delete+insert, under the
+    same fence: only the rows where the condition is true are replaced, every row of ``data`` comes
+    in, and only the files that held a deleted row are rewritten (:func:`replace_rows`).
 
     Same compare-and-swap trick: pin to ``read_version`` and ``max_commit_retries=0`` so a concurrent
     commit fails the overwrite instead of clobbering it. (An overwrite, like an append, is
@@ -1834,6 +1854,16 @@ def overwrite_if_unchanged(
             "overwrite_if_unchanged requires read_version (the version the caller read). A fenced "
             "overwrite must be pinned to its snapshot — a brand-new table goes through write_delta."
         )
+    if delete_condition is not None:
+        data = coerce_naive_timestamps(data, path=path, storage_options=storage_options,
+                                       timestamp_ntz=timestamp_ntz, existing_dt=existing_dt)
+        replace_rows(cur, path, data, delete_condition, read_version=read_version,
+                     storage_options=storage_options, row_group_rows=row_group_rows,
+                     target_file_size=target_file_size, operation="DELETE+INSERT", alias=alias,
+                     covers=False)
+        _maintain(cur, path, storage_options=storage_options,
+                  target_file_size=target_file_size, row_group_cap=row_group_rows)
+        return
     # Route through the single write seam with the CAS pin. write_delta(overwrite) then vacuums +
     # cleans up exactly as the plain overwrite path does, so the replaced version's files retire.
     write_delta(

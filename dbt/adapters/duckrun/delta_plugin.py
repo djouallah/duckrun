@@ -351,8 +351,8 @@ class Plugin(BasePlugin):
             strategy = strategy or ("merge" if unique_key else "append")
 
             # delete+insert: delete the target rows whose unique_key appears in the incoming batch, then
-            # insert EVERY incoming row (duplicates preserved) — computed in DuckDB and written as a
-            # fenced full-table overwrite (overwrite_if_unchanged, CAS to vB). NOT an alias for merge:
+            # insert EVERY incoming row (duplicates preserved) — the files holding a deleted row are
+            # rewritten and the batch added, in one commit fenced to vB. NOT an alias for merge:
             # merge UPDATEs matched rows and REJECTS a duplicate-key source (duckrun fails loud, like
             # Spark/Snowflake/BigQuery), whereas delete+insert replaces whole rows and tolerates duplicate
             # keys — matching dbt-duckdb's delete+insert exactly.
@@ -847,13 +847,13 @@ class Plugin(BasePlugin):
         ``incremental_predicates`` that spare a matched key so its old row STAYS while its new row is
         also inserted (a deliberate duplicate, per dbt's contract).
 
-        The delete condition is evaluated in DuckDB, not delta_rs: keep the target rows the delete
-        would NOT remove (``(delete_cond) IS NOT TRUE`` — DELETE removes only TRUE matches, so FALSE
-        and NULL rows stay, matching SQL DELETE incl. NULL keys), UNION the whole batch, and overwrite.
-        delta_rs's own ``delete(predicate)`` is avoided on purpose: it runs the predicate through the
-        Delta kernel for file-skipping, which rejects an Int32-column vs Int64-literal comparison (the
-        type bare integer literals get) — DuckDB just coerces. Staging through a TEMP table detaches
-        the read from the table before the overwrite replaces it.
+        DuckDB finds the files that hold a row to delete, rewrites only those without it, and writes
+        the batch to new files (``overwrite_if_unchanged(delete_condition=)``). DELETE removes only TRUE matches, so rows
+        where the condition is FALSE or NULL stay (NULL keys included). The batch is staged once, so the
+        delete and the insert see the same rows.
+
+        A table whose files cannot be rewritten one by one but can be overwritten whole (change data
+        feed) keeps the older path: the kept rows plus the batch, as one full overwrite.
 
         The delete is an in-DuckDB anti-join (``EXISTS (SELECT 1 FROM batch s WHERE s.k = t.k)``), not
         a Python-materialized ``IN (lit, …)`` set — so a multi-million-row batch does not round-trip
@@ -891,8 +891,9 @@ class Plugin(BasePlugin):
                 + "Reconcile the model SQL with the table (or use on_schema_change / --full-refresh)."
             )
 
+        batch = engine.tmp_name("dib", path)
         key_join = " AND ".join(f's."{k}" = t."{k}"' for k in keys)
-        delete_cond = f"EXISTS (SELECT 1 FROM {name} s WHERE {key_join})"
+        delete_cond = f'EXISTS (SELECT 1 FROM "{batch}" s WHERE {key_join})'
         preds = self._delete_insert_predicates(incremental_predicates)
         if preds:
             # Qualify bare target columns to the target alias `t` (quote-aware, not regex — see #4).
@@ -913,18 +914,26 @@ class Plugin(BasePlugin):
             if (c.lower() in batch_naive
                     and tgt_types.get(c.lower(), "").startswith("TIMESTAMP WITH TIME ZONE")):
                 return f'timezone(\'UTC\', CAST("{c}" AS TIMESTAMP)) AS "{c}"'
-            return f'"{c}"'
+            return f'"{c}" AS "{c}"'
 
         tcols_t = ", ".join(f't."{c}"' for c in target_cols)
         tcols = ", ".join(_bcol(c) for c in target_cols)
         tmp = engine.tmp_name("di", path)
-        cur.execute(
-            f'CREATE OR REPLACE TEMP TABLE "{tmp}" AS '
-            f"SELECT {tcols_t} FROM delta_scan('{loc_sql}', version => {vB}) t "
-            f"WHERE ({delete_cond}) IS NOT TRUE "
-            f"UNION ALL SELECT {tcols} FROM {name}"
-        )
+        cur.execute(f'CREATE OR REPLACE TEMP TABLE "{batch}" AS SELECT {tcols} FROM {name}')
         try:
+            dt = existing_dt if existing_dt is not None else engine.open_if_exists(path, storage_options)
+            if engine.cow.unsupported_reason(dt) is None or engine.cow.unsupported_reason(dt, "overwrite"):
+                engine.overwrite_if_unchanged(
+                    path, cur.sql(f'SELECT * FROM "{batch}"'), delete_condition=delete_cond, alias="t",
+                    read_version=vB, storage_options=storage_options, cur=cur,
+                    row_group_rows=row_group_rows, target_file_size=target_file_size,
+                    timestamp_ntz=timestamp_ntz, existing_dt=dt)
+                return
+            cur.execute(
+                f'CREATE OR REPLACE TEMP TABLE "{tmp}" AS '
+                f"SELECT {tcols_t} FROM delta_scan('{loc_sql}', version => {vB}) t "
+                f"WHERE ({delete_cond}) IS NOT TRUE "
+                f'UNION ALL SELECT * FROM "{batch}"')
             data = cur.sql(f'SELECT * FROM "{tmp}"')
             # Fence the overwrite to vB (the version the kept rows were read at): CAS via
             # overwrite_if_unchanged so a writer that committed since vB fails the run loudly instead
@@ -941,7 +950,8 @@ class Plugin(BasePlugin):
                 existing_dt=existing_dt,
             )
         finally:
-            cur.execute(f'DROP TABLE IF EXISTS "{tmp}"')
+            for t in (tmp, batch):
+                cur.execute(f'DROP TABLE IF EXISTS "{t}"')
 
     def _store_insert(
         self, path, cur, name, data, unique_key, storage_options,

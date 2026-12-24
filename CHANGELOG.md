@@ -13,6 +13,13 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - **`run_python` leaves credential files out of a shipped folder**: `.env*`, `*.pem`, `*.key`,
   `*.pfx`, `*.p12`. Each skipped file is printed.
+- **`delete+insert` rewrites only the files that hold a deleted row**, not the whole table, and
+  evaluates the model once. Same result and same fence. A change-data-feed table keeps the full
+  overwrite, since its files cannot be rewritten one by one.
+- **An overwrite vacuums once a day, not on every run.** The first overwrite of each UTC day does it.
+- **`persist_docs` writes only descriptions that changed**, instead of one commit per column per run.
+- **On Fabric, DuckDB spills to the large work disk.** It was meant to, but DuckDB's `.tmp` default was
+  taken for a user setting, so it spilled to the small one.
 
 ### Fixed
 - **A microbatch model keeps its whole batch when the session is not in UTC.** The batch filter read a

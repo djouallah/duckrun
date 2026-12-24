@@ -175,7 +175,7 @@ The first run (or `--full-refresh`, or a missing table) overwrites. Later runs a
 |------------------------------------|-------------------------------------------|--------------|
 | `merge` (default with `unique_key`) | upsert — update matched, insert new       | `unique_key` |
 | `insert`                           | insert only new keys — a DuckDB anti-join committed as a **plain append** | `unique_key` |
-| `delete+insert`                    | delete the batch's keys, insert the whole batch (duplicates preserved) | `unique_key` |
+| `delete+insert`                    | delete the batch's keys, insert the whole batch (duplicates preserved); only the files holding a deleted row are rewritten | `unique_key` |
 | `append` (default without `unique_key`) | append; **auto-fenced** when the model reads `{{ this }}` | — |
 | `microbatch`                       | `replaceWhere` per dbt-driven `event_time` window | `event_time` |
 
@@ -303,7 +303,7 @@ Delta has no post-commit maintenance of its own, so duckrun runs it inline after
 
 | write | maintenance |
 |---|---|
-| `table` / overwrite | `vacuum` + metadata cleanup every run |
+| `table` / overwrite | `vacuum` + metadata cleanup, on the first overwrite of each UTC day |
 | `append`, `merge`, `insert`, `microbatch`, `delete+insert` | compaction + `vacuum` + cleanup once the small-file byte debt is worth it (≥8 files under half the target size AND ≥2× the target in small bytes) |
 
 Every table duckrun creates is stamped `delta.checkpointInterval = 10` (delta-rs's default is 100), creation-only. Every `vacuum` uses delta-rs's safe retention (7 days), so a file a concurrent reader may still be reading is never deleted; a superseded file lingers for that window.

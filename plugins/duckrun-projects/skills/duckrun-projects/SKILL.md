@@ -328,8 +328,8 @@ are strict: ANY concurrent write to the same table aborts them, even to unrelate
 its anti-join from going stale). So overlapping schedules or external writers on such
 a table mean retries, not corruption — design schedules accordingly. `append` is fenced
 only when the model reads `{{ this }}`; a blind append of genuinely new data has no guard,
-by design. `delete+insert` commits as a fenced full-table overwrite (same
-compare-and-swap).
+by design. `delete+insert` rewrites only the files that hold a deleted row, under the same
+compare-and-swap.
 Microbatch's per-window delete+insert is not protected against concurrent writers —
 don't run other writers against a microbatch table during its window.
 
@@ -421,7 +421,7 @@ Good fit for ingestion steps (downloads, unzipping, API calls) that end in a rel
 
 ## Maintenance: already handled — do not add OPTIMIZE/VACUUM jobs
 
-duckrun compacts and vacuums inline on every write: overwrite vacuums every run;
+duckrun compacts and vacuums inline: the first overwrite of each UTC day vacuums;
 append/merge compact on **byte debt**, not file count — a compaction fires once the
 table holds ≥8 small files (under half the 256 MB target size) carrying ≥512 MB of
 small bytes combined, and only the partitions with offending files are rewritten (a

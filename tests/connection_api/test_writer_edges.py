@@ -739,3 +739,15 @@ def test_the_text_null_in_a_partition_column_stays_text(c):
     c.sql("create table np partitioned by (p) as select * from "
           "(values (1, 'NULL'), (2, null), (3, '__HIVE_DEFAULT_PARTITION__')) t(i, p)")
     assert _both(c, "np", ["i", "p"]) == [(1, "NULL"), (2, None), (3, "__HIVE_DEFAULT_PARTITION__")]
+
+
+def test_persist_docs_commits_only_what_changed(c):
+    c.sql("create table docs as select 1 as id, 2 as v")
+    path = _p(c, "docs")
+    engine.persist_docs_to_delta(path, "a table", {"id": "key", "v": "value"})
+    version = _version(c, "docs")
+    engine.persist_docs_to_delta(path, "a table", {"id": "key", "v": "value"})
+    assert _version(c, "docs") == version
+    engine.persist_docs_to_delta(path, "a table", {"id": "key", "v": "new text"})
+    assert _version(c, "docs") == version + 1
+    assert engine.read_delta_docs(path) == ("a table", {"id": "key", "v": "new text"})

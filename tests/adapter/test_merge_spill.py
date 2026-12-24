@@ -401,3 +401,31 @@ def _fake_disk(monkeypatch, free_bytes):
     monkeypatch.setattr(_shutil, "disk_usage", lambda path: _Usage)
 
 
+@pytest.mark.parametrize("current, moved", [(".tmp", True), ("/data/spill", False)])
+def test_fabric_spills_to_the_work_disk_unless_told_otherwise(monkeypatch, current, moved):
+    """DuckDB's default is `.tmp`, not empty, so the work disk was never used."""
+    work = "/home/trusted-service-user/work"
+    monkeypatch.setattr(engine.os.path, "isdir", lambda p: p == work)
+    monkeypatch.setattr(engine.os, "makedirs", lambda *a, **k: None)
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    con = _FakeCon({"memory_limit": "100.0 GiB", "temp_directory": current})
+    engine.configure_duckdb_session(con)
+    spill = [v for k, v in con.sets if k == "temp_directory"]
+    assert [v.startswith(work) for v in spill] == ([True] if moved else [])
+
+
+def test_overwrites_vacuum_once_a_day(tmp_path, monkeypatch):
+    import duckdb
+    from deltalake import DeltaTable
+    path = (tmp_path / "t").as_posix()
+    con = duckdb.connect()
+    ran = []
+    monkeypatch.setattr(DeltaTable, "vacuum", lambda self, **k: ran.append(self.version()))
+    day = 24 * 3600 * 1000
+    stamps = {}
+    monkeypatch.setattr(DeltaTable, "history", lambda self, limit=None: [
+        {"timestamp": stamps[v]} for v in range(self.version(), max(-1, self.version() - 2), -1)])
+    for version, at in enumerate([5 * day, 5 * day + 1, 6 * day - 1, 6 * day, 6 * day + 1]):
+        stamps[version] = at
+        engine.write_delta(path, con.sql(f"select {version} as id"), "overwrite", cur=con)
+    assert ran == [3]

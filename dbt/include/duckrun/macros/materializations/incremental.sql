@@ -9,7 +9,8 @@
     - insert : insert only keys not already present (idempotent across runs), requires unique_key;
       like merge, a duplicate-key source fails loud.
     - delete+insert: delete target rows whose unique_key is in the batch, then insert the WHOLE
-      batch (duplicates preserved) — a fenced full-table overwrite (CAS to vB); requires unique_key.
+      batch (duplicates preserved), as one commit fenced to vB that rewrites only the files holding a
+      deleted row; requires unique_key.
       Differs from merge: merge updates matched rows and rejects a duplicate-key source, whereas
       delete+insert replaces whole rows and TOLERATES duplicate keys.
     - append (default when no unique_key): appends the batch. A model that reads {{ this }} (a
