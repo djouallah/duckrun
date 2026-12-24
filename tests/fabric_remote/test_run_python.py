@@ -347,3 +347,57 @@ def test_zip_payload_folder_leaves_credential_files_behind(tmp_path, capsys):
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         assert set(zf.namelist()) == {"main.py", "environment.py"}
     assert ".env.prod" in capsys.readouterr().out
+
+
+def _flaky_poll(fake, answers):
+    """``fake`` with its job-status GETs answered from ``answers`` first (an exception is raised)."""
+    left = list(answers)
+
+    def call(method, url, **kw):
+        if method == "GET" and "/inst/inst-" in url and left:
+            a = left.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            return a
+        return fake(method, url, **kw)
+    return call
+
+
+def test_run_python_rides_out_a_lost_connection_while_polling(tmp_path, monkeypatch):
+    """A dropped poll read as a dead job started a second copy next to the running one."""
+    import requests
+    script = tmp_path / "job.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    fake = FakeFabric()
+    ws = _ws(_flaky_poll(fake, [requests.exceptions.ConnectionError("reset"), FakeResp(503)]),
+             monkeypatch)
+    _stub_result(monkeypatch, [{"runid": "r", "returncode": 0, "success": True, "log": "ok"}])
+
+    assert ws.run_python(str(script), lakehouse="lake", attempts=3).success
+    assert fake.started == 1 and fake.deleted
+
+
+def test_run_python_leaves_a_job_that_may_still_run_alone(tmp_path, monkeypatch, capsys):
+    script = tmp_path / "job.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    fake = FakeFabric()
+    ws = _ws(_flaky_poll(fake, [FakeResp(403)]), monkeypatch)
+    _stub_result(monkeypatch, [RuntimeError("404")])
+
+    with pytest.raises(fr.RemoteRunError) as excinfo:
+        ws.run_python(str(script), lakehouse="lake", attempts=3)
+    assert fake.started == 1, "no second copy while the first may be running"
+    assert not fake.deleted, "a notebook must not be deleted under a running job"
+    assert excinfo.value.item_id == "item-guid" and "item-guid" in capsys.readouterr().out
+
+
+def test_run_python_does_not_rerun_a_completed_job_without_a_result(tmp_path, monkeypatch):
+    script = tmp_path / "job.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    fake = FakeFabric()
+    ws = _ws(fake, monkeypatch)
+    _stub_result(monkeypatch, [RuntimeError("404")])
+
+    with pytest.raises(fr.RemoteRunError, match="no result"):
+        ws.run_python(str(script), lakehouse="lake", attempts=3)
+    assert fake.started == 1 and fake.deleted

@@ -691,3 +691,23 @@ def test_github_oidc_token_returns_none_after_all_attempts_fail(monkeypatch):
     auth = _arm_oidc(monkeypatch, fail_first=99)  # every attempt times out
     assert auth._github_oidc_token() is None
     assert _FlakyCred.calls["n"] == auth._OIDC_ATTEMPTS
+
+
+@pytest.mark.parametrize("method, calls, ok", [("get", 2, True), ("post", 1, False)])
+def test_retry_request_retries_a_dropped_connection_only_when_repeatable(monkeypatch, method, calls, ok):
+    import requests
+    seen = []
+
+    def flaky(url, **kw):
+        seen.append(url)
+        if len(seen) == 1:
+            raise requests.exceptions.ConnectionError("reset")
+        return _PageResp(status_code=200)
+    monkeypatch.setattr(requests, method, flaky)
+    monkeypatch.setattr(remote, "_sleep", lambda s: None)
+    if ok:
+        assert remote.retry_request(method, "https://x", headers={}).status_code == 200
+    else:
+        with pytest.raises(requests.exceptions.ConnectionError):
+            remote.retry_request(method, "https://x", headers={})
+    assert len(seen) == calls

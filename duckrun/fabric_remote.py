@@ -59,6 +59,10 @@ class RemoteRunError(RuntimeError):
     item_id: Optional[str] = None
 
 
+class _JobStateUnknown(RemoteRunError):
+    """The job was started, or may have been, and never seen to end: it may still be running."""
+
+
 # --------------------------------------------------------------------------------------------------
 # Payload packaging + notebook building (pure — no network)
 # --------------------------------------------------------------------------------------------------
@@ -617,14 +621,22 @@ def _run_job_and_wait(token: str, ws_id: str, item_id: str, job_type: str = "Run
     terminal status; raises ``RemoteRunError`` on a non-Completed terminal state or timeout.
     ``job_type`` is the Fabric job kind — ``"RunNotebook"`` for a notebook, ``"Pipeline"`` for a data
     pipeline. Compute size (vCores) is carried by the notebook's ``%%configure`` cell, which API runs
-    honor. ``tail`` (optional zero-arg callable) is invoked once per poll — the hook the runner uses
-    to stream the remote log live; its failures are swallowed (tailing must never kill a run).
+    honor. A lost connection or a throttled answer while polling says nothing about the job, so polling
+    goes on until the deadline. When the job may still be running at the end (deadline passed, or the
+    start request died half-way), raises ``_JobStateUnknown``. ``tail`` (optional zero-arg callable) is
+    invoked once per poll, to stream the remote log live; its failures are swallowed (tailing must
+    never kill a run).
     Status lines are only printed on TRANSITIONS so the tailed log is the heartbeat, not
     'InProgress' spam."""
-    resp = _http_request(
-        "POST", f"{_FABRIC_API}/workspaces/{ws_id}/items/{item_id}/jobs/instances",
-        token=token, params={"jobType": job_type},
-    )
+    from requests.exceptions import RequestException
+
+    try:
+        resp = _http_request(
+            "POST", f"{_FABRIC_API}/workspaces/{ws_id}/items/{item_id}/jobs/instances",
+            token=token, params={"jobType": job_type},
+        )
+    except RequestException as exc:
+        raise _JobStateUnknown(f"lost the connection while starting the job: {exc}") from exc
     if resp.status_code not in (200, 201, 202):
         resp.raise_for_status()
         raise RemoteRunError(f"unexpected status {resp.status_code} starting job: {resp.text[:200]}")
@@ -640,8 +652,18 @@ def _run_job_and_wait(token: str, ws_id: str, item_id: str, job_type: str = "Run
         # poll started with — re-acquire near expiry or the poll itself dies with a 401 while
         # the remote job keeps running.
         token = _fresh_token(token, auth.get_fabric_token)
-        r = _http_request("GET", instance_url, token=token)
-        r.raise_for_status()
+        try:
+            r = _http_request("GET", instance_url, token=token)
+        except RequestException as exc:
+            _log(f"job status unavailable, still polling: {exc}")
+            continue
+        if r.status_code in _remote._RETRY_STATUS:
+            _log(f"job status unavailable (HTTP {r.status_code}), still polling")
+            continue
+        try:
+            r.raise_for_status()
+        except Exception as exc:
+            raise _JobStateUnknown(f"cannot read the job's status: {exc}") from exc
         body = r.json()
         status = body.get("status", "Unknown")
         if status != last_logged:
@@ -657,7 +679,7 @@ def _run_job_and_wait(token: str, ws_id: str, item_id: str, job_type: str = "Run
                 reason = body.get("failureReason") or body
                 raise RemoteRunError(f"remote job {status}: {reason}")
             return status
-    raise RemoteRunError(f"remote job did not finish within {_POLL_TIMEOUT}s (last status {status})")
+    raise _JobStateUnknown(f"remote job did not finish within {_POLL_TIMEOUT}s (last status {status})")
 
 
 def _schedule_item(token: str, ws_id: str, item_id: str, job_type: str, configuration: dict) -> str:
@@ -752,8 +774,10 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
     Session-level failures — the job dies WITHOUT writing the result JSON, i.e. the payload
     never ran (typically capacity throttling right after another heavy job, or contention) —
     are retried up to ``attempts`` with growing ``backoffs``. A result whose payload ran and
-    failed is returned as-is, never retried. The previous result object is deleted up front so
-    a stale success can never masquerade as this run's.
+    failed is returned as-is, never retried. Neither is a job that completed without a readable result
+    (its payload ran) or one that may still be running: its notebook is then left in place, with a
+    warning naming it, because a second copy or a delete under it would do harm. The previous result
+    object is deleted up front so a stale success can never masquerade as this run's.
 
     Returns the result dict with ``_streamed_chars`` added (how much of ``log`` the live tail
     already printed — callers print only the remainder) and ``_item_id`` (the notebook this ran in,
@@ -777,6 +801,7 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
                                folder_id=_ensure_folder(fabric_token, ws_id, _TEMP_FOLDER))
     job_err: Optional[Exception] = None
     result: Optional[dict] = None
+    maybe_running = False
     try:
         for attempt in range(1, attempts + 1):
             job_err = None
@@ -785,6 +810,7 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
                 _run_job_and_wait(fabric_token, ws_id, item_id, tail=_tail)
             except Exception as exc:  # noqa: BLE001 — result read decides, not the job state
                 job_err = exc
+                maybe_running = isinstance(exc, _JobStateUnknown)
             try:
                 # The wait can consume most of the tokens' ~1h life — re-check before the read.
                 result = read_result_json(result_path,
@@ -792,15 +818,20 @@ def _execute_notebook(*, fabric_token: str, storage_token: str, ws_id: str, name
             except Exception:  # noqa: BLE001 — absent result = the payload never ran
                 result = None
             if result is not None:
+                maybe_running = False      # the payload writes it last
                 result["_streamed_chars"] = streamed["chars"]
                 result["_item_id"] = item_id
                 return result
+            if maybe_running or job_err is None:
+                break
             if attempt < attempts:
                 delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
                 _log(f"job died before the payload ran ({job_err}); retrying in {delay}s")
                 _sleep(delay)
     finally:
-        if not keep_notebook:
+        if maybe_running:
+            _log(f"warning: the job may still be running; notebook {item_id} ({name}) was left in place")
+        elif not keep_notebook:
             _delete_item(_fresh_token(fabric_token, auth.get_fabric_token), ws_id, item_id)
         _dfs_delete(log_path, _fresh_token(streamed["token"], auth.get_onelake_token))
     if job_err is not None:

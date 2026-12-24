@@ -154,7 +154,9 @@ def retry_request(method: str, url: str, *, headers: dict, params: Optional[dict
                   json_body: Optional[dict] = None, timeout: int = 30):
     """A bounded-retry HTTP call — THE one retry loop for every OneLake/Fabric REST call (DFS data
     plane here, Fabric control plane via ``fabric_remote``): retries transient 429/5xx (see
-    ``_RETRY_STATUS``) honoring a numeric ``Retry-After``, else exponential backoff. Non-retryable
+    ``_RETRY_STATUS``) honoring a numeric ``Retry-After``, else exponential backoff. A dropped
+    connection or a timeout is retried too, for GET / HEAD only: a POST may have been carried out
+    before the connection died, and sending it again would do it twice. Non-retryable
     responses (including 404) are returned as-is for the caller's own status handling; after the
     last attempt the final (still-transient) response is returned so the caller's
     ``raise_for_status`` fails loud."""
@@ -172,7 +174,13 @@ def retry_request(method: str, url: str, *, headers: dict, params: Optional[dict
         kwargs["json"] = json_body
     resp = None
     for attempt in range(_MAX_ATTEMPTS):
-        resp = fn(url, **kwargs)
+        try:
+            resp = fn(url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if method.upper() not in ("GET", "HEAD") or attempt == _MAX_ATTEMPTS - 1:
+                raise
+            _sleep(float(2 ** attempt))
+            continue
         if resp.status_code not in _RETRY_STATUS:
             return resp
         if attempt < _MAX_ATTEMPTS - 1:
