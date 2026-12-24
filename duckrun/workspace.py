@@ -1126,9 +1126,12 @@ class Workspace:
             server = self.sql_endpoint(target)
 
         def _swap(match):
-            call = match.group(0)
-            call = call.replace(match.group("server"), server)
-            return call.replace(match.group("db"), target)
+            # By position: a database called "data" is also part of the server's host name.
+            call, at = match.group(0), match.start()
+            for group, new in (("db", target), ("server", server)):
+                lo, hi = match.start(group) - at, match.end(group) - at
+                call = call[:lo] + new + call[hi:]
+            return call
 
         return _SQL_DATABASE_REF.sub(_swap, text).encode("utf-8")
 

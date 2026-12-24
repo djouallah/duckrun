@@ -1461,3 +1461,14 @@ def test_schedule_rejects_bad_time(_patch):
     with pytest.raises(fr.RemoteRunError, match="invalid schedule time"):
         _ws().schedule("load.json", weekly=["Mon"], at="25:00")
     _ws().schedule("load.json", daily="06:30")  # sane time still accepted
+
+
+def test_repoint_of_a_database_named_like_part_of_the_host(monkeypatch):
+    """`data` is also in `datawarehouse`: a text replace rewrote the new server's host name."""
+    ws = wsmod.Workspace("12345678-1234-1234-1234-123456789abc", token="T")
+    host = "abc.datawarehouse.fabric.microsoft.com"
+    monkeypatch.setattr(ws, "_items", lambda kind: [{"displayName": "gold", "id": "1"}])
+    monkeypatch.setattr(ws, "sql_endpoint", lambda warehouse=None: host)
+    bim = rb'Sql.Database(\"old.datawarehouse.fabric.microsoft.com\", \"data\")'
+    assert ws._repoint_dq_bim(bim, "gold", "m.bim") == \
+        rb'Sql.Database(\"abc.datawarehouse.fabric.microsoft.com\", \"gold\")'

@@ -159,3 +159,8 @@ def test_store_single_catalog_uses_default():
     p = _plugin({}, {"bearer_token": "SILVER"})
     assert p._catalog_storage_options("silver") == {"bearer_token": "SILVER"}
     assert p._catalog_storage_options("lh_bronze") == {"bearer_token": "SILVER"}
+
+
+def test_two_catalogs_never_share_a_secret():
+    names = {secret.scoped_secret_name(n) for n in ("sales-eu", "sales_eu", "sales.eu")}
+    assert len(names) == 3 and "duckrun_cat_sales_eu" in names

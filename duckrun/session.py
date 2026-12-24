@@ -1448,6 +1448,9 @@ class DuckSession:
         refused outright, so a typo'd ``local_folder`` cannot become "delete everything remote".
         Deletes are individual files, one obstore delete per key.
 
+        A read-only session (the default) protects Delta tables; this file transfer is not one, so it
+        works there too, deletes included.
+
         ``sync`` governs *presence*, ``overwrite`` governs *content*: a file present on both sides is
         still skipped unless ``overwrite=True``. A deploy that expects edited models to land wants
         ``overwrite=True, sync=True``."""

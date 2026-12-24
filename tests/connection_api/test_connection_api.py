@@ -2552,3 +2552,23 @@ def test_maintain_honors_model_geometry(conn, monkeypatch):
     # Unset -> the defaults, unchanged.
     engine._maintain(conn._connection, loc, storage_options=conn.storage_options)
     assert captured["target"] == engine._TARGET_FILE_SIZE
+
+
+def test_iceberg_session_attaches_again_when_the_token_is_about_to_expire(monkeypatch):
+    """The token is fixed at ATTACH, so without this a session stopped working after about an hour."""
+    attached = []
+
+    def attach(con, name, path, schema=None, storage_options=None, read_only=True):
+        attached.append((name, storage_options["bearer_token"], read_only))
+        con.execute(f"ATTACH OR REPLACE ':memory:' AS \"{name}\"")
+        con.execute(f'CREATE SCHEMA IF NOT EXISTS "{name}".dbo')
+        return storage_options, "dbo"
+    monkeypatch.setattr(iceberg_mod, "attach_iceberg_catalog", attach)
+    s = iceberg_mod.IcebergSession("ws/lh.Lakehouse", {"bearer_token": "OLD"}, read_only=False)
+    s.sql("select 1")
+    assert attached == [("lh", "OLD", False)]
+    monkeypatch.setattr(iceberg_mod.secret, "refreshed",
+                        lambda so: {"bearer_token": "NEW"} if so["bearer_token"] == "OLD" else so)
+    assert s.sql("select current_database()").fetchall() == [("lh",)]
+    s.sql("select 1")
+    assert attached == [("lh", "OLD", False), ("lh", "NEW", False)]

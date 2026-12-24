@@ -18,6 +18,7 @@ This module is the single place that mints that secret, used by both the connect
 path (the plugin's ``configure_connection``) and the discovery path (the adapter), so the
 two can't drift.
 """
+import hashlib
 import os
 import re
 from typing import Dict, Optional
@@ -32,8 +33,14 @@ TOKEN_KEYS = ("bearer_token", "token", "access_token")
 
 
 def scoped_secret_name(catalog_name: str) -> str:
-    """A stable DuckDB secret name for an attached catalog's path-scoped Azure token."""
-    return "duckrun_cat_" + re.sub(r"[^0-9A-Za-z_]", "_", str(catalog_name))
+    """A stable DuckDB secret name for an attached catalog's path-scoped Azure token. A name that had
+    to be sanitized gets a hash of the original: ``sales-eu`` and ``sales_eu`` are two catalogs, and
+    one secret between them would leave the first with the other's token."""
+    name = str(catalog_name)
+    safe = re.sub(r"[^0-9A-Za-z_]", "_", name)
+    if safe != name:
+        safe += "_" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return "duckrun_cat_" + safe
 
 
 def bearer_token(storage_options: Optional[Dict[str, str]]) -> Optional[str]:

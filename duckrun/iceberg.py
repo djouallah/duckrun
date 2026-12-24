@@ -134,6 +134,8 @@ def attach_iceberg_catalog(con, name: str, path: str, schema: Optional[str] = No
 class IcebergSession:
     """A session bound to one or more Iceberg REST catalogs. ``sql()`` is DuckDB, unfiltered."""
 
+    _catalogs: Dict[str, tuple] = {}     # replaced per session in __init__
+
     def __init__(self, path: str, storage_options: Optional[Dict[str, str]] = None,
                  schema: Optional[str] = None, read_only: bool = True,
                  name: Optional[str] = None):
@@ -176,7 +178,21 @@ class IcebergSession:
         Nothing is parsed or rewritten. Reads, DDL and writes are all DuckDB's own against the
         Iceberg catalog; what a catalog permits (including read-only, which is DuckDB's ATTACH
         flag) is decided by DuckDB and Fabric, not by duckrun."""
+        self._refresh_tokens()
         return self.con.sql(query)
+
+    def _refresh_tokens(self) -> None:
+        """Attach again each catalog whose token is about to expire: DuckDB takes the token at ATTACH
+        time, so a session would stop working after about an hour. Checked on every statement (it only
+        reads the token's expiry). A failed refresh warns and keeps the catalog as it is."""
+        for name, (path, so, schema, read_only) in list(self._catalogs.items()):
+            fresh = secret.refreshed(so)
+            if fresh is so:
+                continue
+            try:
+                self._attach(name, path, fresh, schema, read_only)
+            except Exception as exc:
+                print(f"[warn] could not refresh the token of iceberg catalog '{name}': {exc}")
 
     def register(self, name: str, obj) -> "IcebergSession":
         """Register a Python object (DataFrame, Arrow table, …) as a DuckDB view named ``name`` so

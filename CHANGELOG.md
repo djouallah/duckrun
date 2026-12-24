@@ -36,6 +36,18 @@ All notable changes to this project will be documented in this file.
   statement was checked, so `select 1; copy ... to ...` wrote the file.
 - **An old `deltalake` gets the "upgrade and restart the kernel" message again**, not an `ImportError`
   on `import duckrun`.
+- **A python model's append is fenced to the version before the model ran.** The version was read after
+  it, and the append was not fenced at all. A write that lands during the run now fails it.
+- **`ALTER TABLE ... DROP / RENAME COLUMN` keeps the rest of the table's definition**: NOT NULL, column
+  comments, the description, and the partitioning when the partition column is renamed. A column that a
+  CHECK constraint or a generated column uses is refused, as is any table with a CHECK constraint, which
+  used to fail with a delta kernel error.
+- **The text `'NULL'` in a partition column stays text**; it was stored as a real NULL.
+- **`partition_by: month` works as a bare string**; it was read as `m, o, n, t, h`.
+- **A snapshot works with column names that need quoting**, like `Total Amount`.
+- **An Iceberg session outlives its first token.** It is attached again before the token expires.
+- **Deploying a DirectQuery model whose database is called `data` no longer breaks the server name.**
+- **Catalogs like `sales-eu` and `sales_eu` no longer share one OneLake secret.**
 
 ## [0.6.4]
 
