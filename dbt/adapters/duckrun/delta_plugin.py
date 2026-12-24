@@ -204,8 +204,7 @@ class Plugin(BasePlugin):
         # same fallback the read/discovery path uses. No-op for local/az:// or when a token is present.
         storage_options = secret.with_onelake_token(path, storage_options)
 
-        # Keep `cur` referenced for the whole write so the relation's Arrow stream
-        # stays valid while deltalake consumes it.
+        # The write runs on the cursor that staged the model.
         cur = self._cursor()
         name = self._relation_name(target_config.relation)
         dt0 = engine.open_if_exists(path, storage_options)
@@ -298,7 +297,7 @@ class Plugin(BasePlugin):
                 display_name=model_name, full_rows=full_rows)
             cfg["sort_by"] = sort_by
             # Wide-DECIMAL narrowing, the dbt spelling of session._narrow_wide_decimals: a
-            # DECIMAL(p>18) maps to a 16-byte FLBA that arrow-rs never dictionary-encodes, so a
+            # DECIMAL(p>18) maps to a 16-byte FLBA that DuckDB never dictionary-encodes, so a
             # SORTED BY AUTO write narrows it back to INT64 territory when the exact column max fits.
             # Overwrite branch ONLY — an append/merge increment must keep the existing table's schema —
             # and only on the profiled path.
@@ -426,8 +425,7 @@ class Plugin(BasePlugin):
 
     @staticmethod
     def _geometry_config(cfg):
-        """The per-model write-geometry overrides: ``max_row_group_size`` (rows — deltalake's own
-        ``WriterProperties`` spelling) and ``target_file_size_mb`` (megabytes; converted to bytes
+        """The per-model write-geometry overrides: ``max_row_group_size`` (rows) and ``target_file_size_mb`` (megabytes; converted to bytes
         HERE — everything below the plugin speaks bytes). Returns ``(row_group_rows, target_bytes)``,
         each ``None`` when unset (the fixed 4M ceiling / 256 MB roll stay in charge).
         Explicit values are CEILINGS the engine honors verbatim.
@@ -535,7 +533,7 @@ class Plugin(BasePlugin):
                                 f"AS {engine.quote_ident(col)}")
                     engine.logger.info(
                         f"duckrun: {col} {typ} -> {target} "
-                        f"(max {mv if mv is not None else 'NULL'}; FLBA has no dictionary in arrow-rs)")
+                        f"(max {mv if mv is not None else 'NULL'}; a 16-byte decimal gets no dictionary)")
                 else:
                     engine.logger.info(
                         f"duckrun: {col} {typ} kept: max too large to narrow - no dictionary encoding")

@@ -29,7 +29,7 @@ And the smaller conventions:
 - Prefer folding a new case into the closest existing test file over adding a new one.
 - Never hardcode Azure workspace/lakehouse IDs or tokens; read them from the environment.
 - Keep duckrun **boring**. Prefer the dull, idiomatic solution. The one intentional bet is
-  the Arrow + delta-rs core, because there is no other way to write Delta.
+  the core split: DuckDB writes every data file and delta-rs only commits.
 
 ## Getting set up
 

@@ -330,8 +330,8 @@ a table mean retries, not corruption — design schedules accordingly. `append` 
 only when the model reads `{{ this }}`; a blind append of genuinely new data has no guard,
 by design. `delete+insert` rewrites only the files that hold a deleted row, under the same
 compare-and-swap.
-Microbatch's per-window delete+insert is not protected against concurrent writers —
-don't run other writers against a microbatch table during its window.
+Microbatch replaces its window under that compare-and-swap too, so another writer on the
+table during a batch makes that batch fail.
 
 ## Merge config options
 

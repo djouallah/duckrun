@@ -210,7 +210,7 @@ def _qid(name: str) -> str:
 # or a Delta schema arrive in any of the three spellings.
 _DECIMAL_RE = re.compile(r"(?:DECIMAL|NUMERIC)\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)", re.IGNORECASE)
 # DECIMAL(p, s) with p <= 18 fits INT64; p > 18 forces a 16-byte FIXED_LEN_BYTE_ARRAY, which
-# arrow-rs (the delta-rs writer) NEVER dictionary-encodes — such a column is written PLAIN even
+# DuckDB (like delta-rs's writer) NEVER dictionary-encodes — such a column is written PLAIN even
 # when its value domain is tiny. Narrowing precision back to 18 (scale unchanged) restores INT64,
 # and with it dictionary/RLE encoding and a cheap transcode.
 _DECIMAL_NARROW_PRECISION = 18

@@ -525,7 +525,7 @@ class DuckrunAdapter(DuckDBAdapter):
             self._prefetched = None
 
     def _prefetch_discovery(self, cache_schemas):
-        """Discover, tombstone-filter and view-register every schema's Delta tables in one
+        """Discover, filter and view-register every schema's Delta tables in one
         cross-schema pass; returns ``{(db, schema): [relations]}`` for
         list_relations_without_caching to consume. Semantics per schema are identical to the
         per-schema path — same listing, same tombstone contract, same best-effort registration —
@@ -579,7 +579,7 @@ class DuckrunAdapter(DuckDBAdapter):
         except Exception:  # best-effort: a missing/empty in-memory schema still allows disk discovery
             in_memory = []
 
-        # Inside a cache-population burst everything (listing, tombstone filter, view
+        # Inside a cache-population burst everything (listing, live filter, view
         # registration) already happened in the cross-schema prefetch — just merge.
         if self._prefetched is not None:
             discovered = self._prefetched.get(self._prefetch_key(schema_relation))

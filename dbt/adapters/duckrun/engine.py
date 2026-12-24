@@ -652,7 +652,7 @@ def merge_on_predicate(unique_key, predicates: Optional[List[str]] = None) -> st
 
 
 # DuckDB types with no Delta equivalent (or none DuckDB's parquet writer spells the way Delta
-# readers expect): a write carrying one keeps delta-rs's writer, which casts or refuses them.
+# readers expect): _normalized casts what it can and refuses the rest.
 _NOT_DUCK_WRITABLE = re.compile(
     r"\b(?:U?HUGEINT|UBIGINT|UINTEGER|USMALLINT|UTINYINT|UUID|INTERVAL|TIME|TIMETZ|BIT|BITSTRING|"
     r"ENUM|UNION|VARIANT|JSON|TIMESTAMP_S|TIMESTAMP_MS|TIMESTAMP_NS|GEOMETRY|VARINT|BIGNUM)\b",
@@ -1576,7 +1576,7 @@ def _maintain(cur, path: str, storage_options: Optional[Dict[str, str]] = None, 
 
     The compaction trigger matches the Tier-0 safe button exactly (compaction_debt: at least 8 files
     under half the target AND at least 2x the target in small bytes). compact() reuses the same
-    _writer_properties() read layout (the fixed 4M-row ceiling) and _TARGET_FILE_SIZE every file
+    cow.parquet_options() read layout (the fixed 4M-row ceiling) and _TARGET_FILE_SIZE every file
     write uses, so maintenance (including the consolidation of files a lean MERGE left behind) keeps
     the uniform Direct Lake layout.
 

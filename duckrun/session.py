@@ -1299,7 +1299,7 @@ class DuckSession:
     def _narrow_wide_decimals(self, body: str) -> str:
         """Rewrite a ``SELECT *`` body to narrow wide-``DECIMAL`` columns so they regain dictionary
         encoding, or return it unchanged. A ``DECIMAL(p, s)`` with ``p > 18`` maps to a 16-byte
-        FIXED_LEN_BYTE_ARRAY, which arrow-rs (the delta-rs writer) NEVER dictionary-encodes — the
+        FIXED_LEN_BYTE_ARRAY, which DuckDB (like delta-rs's writer) NEVER dictionary-encodes — the
         column is written PLAIN even when its value domain is tiny (measured: ~1 GB and a 10× cold
         cliff on the Contoso price columns). Narrowing precision to 18 (scale unchanged) restores
         INT64, hence dictionary/RLE and a cheap transcode. See ``sortkey.decimal_narrow_target``.
@@ -1335,7 +1335,7 @@ class DuckSession:
                 repl.append(f"CAST({_qid(col)} AS {target}) AS {_qid(col)}")
                 mv = max_abs[col]
                 print(f"  {col} {typ} -> {target} "
-                      f"(max {mv if mv is not None else 'NULL'}; FLBA has no dictionary in arrow-rs)")
+                      f"(max {mv if mv is not None else 'NULL'}; a 16-byte decimal gets no dictionary)")
             else:
                 print(f"  {col} {typ} kept: max too large to narrow - no dictionary encoding")
         if not repl:
@@ -1510,7 +1510,6 @@ class DuckSession:
             if stale:
                 print(f"Removing {len(stale)} stale file(s) from '{base}'...")
                 for k in stale:
-                    # per key; on OneLake a raw DFS DELETE with the session token (see objectstore.delete)
                     objectstore.delete(store, k, base_url=base, storage_options=so)
                     print(f"  [del] {base}/{k}")
         print("upload complete")

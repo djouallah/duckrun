@@ -1,8 +1,8 @@
 """Layout policy — write-geometry (row-group sizing) + compact/vacuum decisions, in one place.
 
 Pure decisions, no I/O: the fixed write geometry and the ``MaintenancePolicy`` compact/vacuum
-thresholds. The engine owns the *mechanism* (building
-WriterProperties, running the compaction); this module owns *what shape to aim for*, so the write
+thresholds. The engine owns the *mechanism*
+(running the compaction); this module owns *what shape to aim for*, so the write
 path and maintenance size row groups identically from one place.
 
 The maintenance half was extracted from the post-write upkeep that was inlined in ``engine._maintain``
