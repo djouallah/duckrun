@@ -768,11 +768,13 @@ class Plugin(BasePlugin):
         # Re-filter the staged rows to this batch's window (dbt also filters the model's
         # inputs, but this keeps the delete and the insert covering exactly the same range).
         _etime = engine.quote_ident(event_time)
-        window = cur.sql(
-            f"SELECT * FROM {name} WHERE "
-            f"CAST({_etime} AS TIMESTAMP) >= CAST('{start}' AS TIMESTAMP) "
-            f"AND CAST({_etime} AS TIMESTAMP) < CAST('{end}' AS TIMESTAMP)"
-        )
+        if engine.is_timestamptz(cur.sql(f"SELECT {_etime} FROM {name} LIMIT 0").types[0]):
+            # A cast to TIMESTAMP reads the instant in the session time zone; the bounds are UTC.
+            in_window = engine.window_predicate(event_time, start, end, tz=True)
+        else:
+            in_window = (f"CAST({_etime} AS TIMESTAMP) >= CAST('{start}' AS TIMESTAMP) "
+                         f"AND CAST({_etime} AS TIMESTAMP) < CAST('{end}' AS TIMESTAMP)")
+        window = cur.sql(f"SELECT * FROM {name} WHERE {in_window}")
 
         # First batch of a --full-refresh run truncates; later batches (and every batch of a
         # normal run) append into the window. A brand-new table is just created.

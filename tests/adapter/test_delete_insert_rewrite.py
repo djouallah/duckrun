@@ -633,3 +633,26 @@ def test_probe_filters_fall_back_to_a_range_over_the_value_cap(cur):
     assert Plugin._probe_filters(cur, "batch", ["month_key"], ["month_key"]) == [
         '"month_key" >= 0 AND "month_key" <= %d' % (n - 1)
     ]
+
+
+@pytest.mark.parametrize("zone", ["Australia/Brisbane", "America/Los_Angeles"])
+def test_microbatch_keeps_the_whole_utc_window_off_utc(tmp_path, zone):
+    """The batch filter compares a tz-aware event_time to dbt's UTC bounds in UTC: read in the
+    session time zone it silently dropped the hours the zone is away from UTC."""
+    path = (tmp_path / "t").as_posix()
+    con = duckdb.connect()
+    con.execute("SET TimeZone='UTC'")
+    engine.write_delta(path, con.sql(
+        "select -1 as id, TIMESTAMPTZ '2025-12-31 12:00:00+00' as ts "
+        "union all select -2, TIMESTAMPTZ '2026-01-01 12:00:00+00'"), "overwrite", cur=con)
+    con.execute(f"SET TimeZone='{zone}'")
+    con.execute("create view batch as select i as id, "
+                "TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_hours(i::int) as ts from range(24) t(i)")
+    _store_plugin(con).store(_store_target_config(path, "batch", {
+        "incremental": True, "full_refresh": False, "dbt_believes_exists": True,
+        "incremental_strategy": "microbatch", "event_time": "ts", "invocation_id": "i1",
+        "batch_start": "2026-01-01 00:00:00", "batch_end": "2026-01-02 00:00:00",
+        "read_version": DeltaTable(path).version(),
+    }))
+    ids = [r[0] for r in con.sql(f"select id from delta_scan('{path}') order by id").fetchall()]
+    assert ids == [-1, *range(24)]

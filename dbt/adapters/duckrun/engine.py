@@ -1831,6 +1831,26 @@ def replace_where(
               target_file_size=target_file_size, row_group_cap=row_group_rows)
 
 
+def is_timestamptz(typ) -> bool:
+    """True for DuckDB's tz-aware timestamp type."""
+    return str(typ).upper() in ("TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")
+
+
+def window_predicate(column: str, start: str, end: str, *, tz: bool) -> str:
+    """``column`` in ``[start, end)``: the microbatch window. dbt's bounds are UTC wall clocks, so
+    on a tz-aware column (``tz``) they are spelled TIMESTAMPTZ in UTC: a bare string would be read
+    in the SESSION time zone. Otherwise they are string literals DuckDB casts to the column's type
+    (a DATE or a naive TIMESTAMP)."""
+    col = quote_ident(column)
+
+    def _utc(b):
+        b = str(b).strip()
+        return b if re.search(r"(Z|[+-]\d\d(:?\d\d)?)$", b[10:]) else b + "+00"
+    lo, hi = ((f"TIMESTAMPTZ '{_utc(start)}'", f"TIMESTAMPTZ '{_utc(end)}'") if tz
+              else (f"'{start}'", f"'{end}'"))
+    return f"{col} >= {lo} AND {col} < {hi}"
+
+
 def replace_window(
     path: str,
     data,
@@ -1852,21 +1872,11 @@ def replace_window(
     window, insert the batch", as ONE atomic commit (``replaceWhere``). ``start``/``end`` are
     naive ``YYYY-MM-DD HH:MM:SS`` strings (UTC batch bounds from dbt). Delegates to
     :func:`replace_where` with the window predicate; ``read_version`` pins/fences the commit."""
-    # The bounds as string literals: DuckDB casts them to the column's type, so this works whether
-    # event_time is a DATE or a TIMESTAMP. On a tz-aware column a bare string is read in the
-    # SESSION time zone, not UTC — so a laptop off UTC moved the window and refused the batch.
-    # There the bounds are spelled TIMESTAMPTZ in UTC.
-    _col = quote_ident(column)
     dt = existing_dt if existing_dt is not None else open_if_exists(path, storage_options)
     tz = dt is not None and any(
         f.name.lower() == unquote_ident(column).lower()
         and getattr(f.type, "type", None) == "timestamp" for f in dt.schema().fields)
-    def _utc(b):
-        b = str(b).strip()
-        return b if re.search(r"(Z|[+-]\d\d(:?\d\d)?)$", b[10:]) else b + "+00"
-    lo, hi = ((f"TIMESTAMPTZ '{_utc(start)}'", f"TIMESTAMPTZ '{_utc(end)}'") if tz
-              else (f"'{start}'", f"'{end}'"))
-    predicate = f"{_col} >= {lo} AND {_col} < {hi}"
+    predicate = window_predicate(column, start, end, tz=tz)
     replace_where(
         path, data, predicate,
         read_version=read_version, partition_by=partition_by,
