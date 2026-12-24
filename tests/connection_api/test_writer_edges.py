@@ -680,3 +680,62 @@ def test_write_delta_takes_arrow_tables_streams_and_dataframes_without_a_cursor(
     rows = deltalake.DeltaTable(path).to_pyarrow_table().to_pylist()
     assert _sorted([(r["id"], r["v"]) for r in rows]) == _sorted(
         [(1, "a"), (2, "b"), (1, "a"), (2, "b"), (3, "c")])
+
+
+# ── ALTER TABLE … DROP / RENAME COLUMN keep the rest of the definition
+
+def _fields(c, t):
+    return {f.name: f for f in deltalake.DeltaTable(_p(c, t)).schema().fields}
+
+
+def test_alter_drop_and_rename_keep_not_null_comments_and_description(c):
+    c.sql("create table keep (id int not null, v int, w int)")
+    c.sql("insert into keep values (1, 2, 3)")
+    engine.persist_docs_to_delta(_p(c, "keep"), "the table", {"id": "the key", "v": "the value"})
+    c.sql("alter table keep drop column w")
+    c.sql("alter table keep rename column v to v2")
+    f = _fields(c, "keep")
+    assert list(f) == ["id", "v2"]
+    assert not f["id"].nullable and f["v2"].nullable
+    assert f["id"].metadata["comment"] == "the key" and f["v2"].metadata["comment"] == "the value"
+    assert deltalake.DeltaTable(_p(c, "keep")).metadata().description == "the table"
+    assert _both(c, "keep", ["id", "v2"]) == [(1, 2)]
+    with pytest.raises(ValueError, match="NOT NULL"):
+        c.sql("insert into keep values (null, 1)")
+
+
+def test_alter_rename_of_a_partition_column_keeps_the_partitioning(c):
+    c.sql("create table parted partitioned by (p) as select 1 as v, 'a' as p union all select 2, 'b'")
+    c.sql("alter table parted rename column p to region")
+    assert deltalake.DeltaTable(_p(c, "parted")).metadata().partition_columns == ["region"]
+    assert _both(c, "parted", ["v", "region"]) == [(1, "a"), (2, "b")]
+
+
+@pytest.mark.parametrize("stmt", ["drop column v", "rename column v to z"])
+def test_alter_refuses_a_column_a_rule_uses(c, stmt):
+    c.sql("create table ruled (v int, d int generated always as (v * 2), other int)")
+    c.sql("insert into ruled (v, other) values (1, 5)")
+    deltalake.DeltaTable(_p(c, "ruled")).alter.add_constraint({"pos": "other > 0"})
+    before = _version(c, "ruled")
+    with pytest.raises(ValueError, match="generated column d"):
+        c.sql(f"alter table ruled {stmt}")
+    with pytest.raises(ValueError, match="CHECK constraint pos"):
+        c.sql("alter table ruled drop column other")
+    with pytest.raises(ValueError, match="with a CHECK constraint"):
+        c.sql("alter table ruled drop column d")             # delta-rs cannot carry the constraint
+    assert _version(c, "ruled") == before
+
+
+def test_alter_drops_a_generated_column_with_its_expression(c):
+    c.sql("create table gen (v int, d int generated always as (v * 2), e int generated always as (v + 1))")
+    c.sql("insert into gen (v) values (1)")
+    c.sql("alter table gen drop column d")
+    assert _both(c, "gen", ["v", "e"]) == [(1, 2)]
+    c.sql("insert into gen (v) values (5)")                  # the other one is still computed
+    assert _both(c, "gen", ["v", "e"]) == [(1, 2), (5, 6)]
+
+
+def test_the_text_null_in_a_partition_column_stays_text(c):
+    c.sql("create table np partitioned by (p) as select * from "
+          "(values (1, 'NULL'), (2, null), (3, '__HIVE_DEFAULT_PARTITION__')) t(i, p)")
+    assert _both(c, "np", ["i", "p"]) == [(1, "NULL"), (2, None), (3, "__HIVE_DEFAULT_PARTITION__")]

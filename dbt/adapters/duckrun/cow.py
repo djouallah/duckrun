@@ -454,10 +454,11 @@ def _rel_path(filename: str, loc: str) -> str:
 
 
 def _partition_value(duck_type: str, value):
-    """A partition value as Delta serializes it (None for a NULL partition). DuckDB reports a
+    """A partition value as Delta serializes it (None for a NULL partition, which COPY reports as
+    None: the text ``NULL`` is a value like any other). DuckDB reports a
     TIMESTAMPTZ value with its offset ('2024-01-01 10:30:00+00'), which Delta readers refuse; Delta
     wants the UTC wall clock with microseconds, and the same spelling for a naive TIMESTAMP."""
-    if value is None or value in ("NULL", "__HIVE_DEFAULT_PARTITION__"):
+    if value is None:
         return None
     t = str(duck_type).upper()
     if t not in ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP"):

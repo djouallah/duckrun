@@ -1757,38 +1757,6 @@ class _DeltaDML:
         self._refresh_view(rel, schema, loc)
         return True
 
-    def _rewrite_overwrite(self, loc: str, projection: str, *, alias: str = "",
-                           with_prefix: str = "", tail: str = "",
-                           materialize_tag: Optional[str] = None) -> None:
-        """The one read→rewrite→fenced-overwrite skeleton behind the DELETE/UPDATE subquery
-        fallbacks and the three ALTER rewrites: pin the ``delta_scan`` to the version read at
-        statement start (vB), evaluate ``select {projection} from <pinned scan>{tail}`` on the
-        cursor, and commit it via ``overwrite_if_unchanged(read_version=vB, overwrite_schema=True)``
-        — so a writer that commits during the (potentially long) rewrite fails the run loudly
-        instead of being silently clobbered.
-
-        ``alias`` aliases the scan to the target's name so self-qualified references bind.
-        ``materialize_tag`` routes the read through a native temp table first — DELETE/UPDATE use it
-        because their expressions (CTEs/subqueries) must be evaluated fully detached from the Delta
-        table being replaced; the ALTER rewrites stream directly."""
-        vB = self._vB(loc)
-        loc_sql = loc.replace("'", "''")
-        scan = f"delta_scan('{loc_sql}', version => {vB})" + (f' as "{alias}"' if alias else "")
-        sql = f"{with_prefix}select {projection} from {scan}{tail}"
-        if materialize_tag is None:
-            data = self.cursor.sql(sql)
-            engine.overwrite_if_unchanged(loc, data, read_version=vB, overwrite_schema=True,
-                                          storage_options=self.so, cur=self.cursor)
-            return
-        tmp = engine.tmp_name(materialize_tag, loc)
-        self.cursor.execute(f'create or replace temp table "{tmp}" as {sql}')
-        try:
-            data = self.cursor.sql(f'select * from "{tmp}"')
-            engine.overwrite_if_unchanged(loc, data, read_version=vB, overwrite_schema=True,
-                                          storage_options=self.so, cur=self.cursor)
-        finally:
-            self.cursor.execute(f'drop table if exists "{tmp}"')
-
     def _delete(self, m, rel, schema, loc) -> None:
         where = m.group("where")
         where = where.strip() if where else None
@@ -2080,19 +2048,16 @@ class _DeltaDML:
                            dt=self._pinned(loc), read_version=self._vB(loc))
 
     def _alter_drop(self, m, rel, schema, loc) -> None:
-        """`alter table <t> drop column <c>`: no in-place column drop, so rewrite the
-        table WITHOUT the column (DuckDB ``SELECT * EXCLUDE``) under overwrite_schema, fenced to the
-        version read — the same mechanism as ADD COLUMN."""
-        col = engine.unquote_ident(m.group("col"))
-        self._rewrite_overwrite(loc, f'* exclude ({engine.quote_ident(col)})')
+        """`alter table <t> drop column <c>` (see :func:`engine.rewrite_columns`)."""
+        engine.rewrite_columns(self.cursor, loc, dt=self._pinned(loc), read_version=self._vB(loc),
+                               drop=engine.unquote_ident(m.group("col")), storage_options=self.so)
 
     def _alter_rename(self, m, rel, schema, loc) -> None:
-        """`alter table <t> rename column <old> to <new>`: rewrite with the column renamed (DuckDB
-        ``SELECT * RENAME``) under overwrite_schema, fenced to the version read."""
-        old = engine.unquote_ident(m.group("old"))
-        new = engine.unquote_ident(m.group("new"))
-        self._rewrite_overwrite(
-            loc, f'* rename ({engine.quote_ident(old)} as {engine.quote_ident(new)})')
+        """`alter table <t> rename column <old> to <new>` (see :func:`engine.rewrite_columns`)."""
+        engine.rewrite_columns(self.cursor, loc, dt=self._pinned(loc), read_version=self._vB(loc),
+                               rename=(engine.unquote_ident(m.group("old")),
+                                       engine.unquote_ident(m.group("new"))),
+                               storage_options=self.so)
 
     def _insert_schema_evolution(self, m, rel, schema, loc) -> None:
         """`insert with schema evolution into <t> <select|values>` (Spark/Delta spelling): append with

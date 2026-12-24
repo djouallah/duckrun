@@ -925,8 +925,8 @@ def duckdb_write(cur, path: str, data, mode: str, *, partition_by=None, schema_m
             owned.close()
 
 
-def _new_table_schema(cur, view: str):
-    return delta_schema(cur.sql(f'SELECT * FROM "{view}"'))
+def _new_table_schema(cur, view: str, **kept):
+    return delta_schema(cur.sql(f'SELECT * FROM "{view}"'), **kept)
 
 
 def _create_table(cur, view, path, partition_by, storage_options, row_group_rows,
@@ -945,9 +945,13 @@ def _create_table(cur, view, path, partition_by, storage_options, row_group_rows
 
 
 def _replace_table(cur, view, data, dt, path, partition_by, storage_options, read_version,
-                   row_group_rows, target_file_size) -> None:
+                   row_group_rows, target_file_size, kept: Optional[Dict[str, Any]] = None) -> None:
     """CREATE OR REPLACE with another schema or partitioning: a new table definition committed on
-    top of the old one's history (``create_table_with_add_actions(mode='overwrite')``)."""
+    top of the old one's history (``create_table_with_add_actions(mode='overwrite')``). ``kept``
+    (an ALTER) carries what the new definition keeps of the old one: ``not_null`` columns, per-column
+    ``metadata`` and the table ``description``."""
+    kept = dict(kept or {})
+    description = kept.pop("description", None)
     from deltalake.transaction import create_table_with_add_actions
     why = cow.unsupported_reason(dt, "overwrite")
     if why:
@@ -966,12 +970,88 @@ def _replace_table(cur, view, data, dt, path, partition_by, storage_options, rea
     conf.setdefault("delta.checkpointInterval", str(CHECKPOINT_INTERVAL))
     try:
         create_table_with_add_actions(
-            path, _new_table_schema(cur, view), adds, mode="overwrite", partition_by=parts or None,
+            path, _new_table_schema(cur, view, **kept), adds, mode="overwrite",
+            partition_by=parts or None, description=description,
             storage_options=storage_options, configuration=conf,
             commit_properties=_commit_props(read_version, "CREATE OR REPLACE TABLE"))
     except CommitFailedError as e:
         raise _refused(e, "overwrite", path, read_version) from e
     logger.info(f"overwrite: DuckDB write, delta_rs commit (table redefined, {len(adds)} file(s))")
+
+
+def _names_column(expr: str, col: str) -> bool:
+    """Whether a table rule's SQL uses the column ``col`` (string literals and function names apart)."""
+    text = re.sub(r"'(?:[^']|'')*'", "''", expr)
+    return re.search(rf"(?<!\w){re.escape(col)}(?!\w)(?!\s*\()", text, re.I) is not None
+
+
+def rewrite_columns(cur, path: str, *, dt: DeltaTable, read_version: int, drop: Optional[str] = None,
+                    rename: Optional[tuple] = None,
+                    storage_options: Optional[Dict[str, str]] = None) -> None:
+    """``ALTER TABLE … DROP COLUMN`` (``drop``) / ``RENAME COLUMN`` (``rename`` = ``(old, new)``):
+    delta-rs has no in-place form, so the table is rewritten and redefined as ONE commit fenced to
+    ``read_version``. The other columns keep NOT NULL, their comment and other metadata; partitioning
+    stays, under the new name when the partition column is the one renamed. Refused before anything
+    is written: a column a CHECK constraint or another generated column uses (the rule would no longer
+    hold), and any table with a CHECK constraint (delta-rs cannot redefine one, see below)."""
+    dt.load_as_version(read_version)
+    fields = {f.name.lower(): f for f in dt.schema().fields}
+    asked = drop if rename is None else rename[0]
+    if asked.lower() not in fields:
+        raise ValueError(f"ALTER TABLE: no column {asked!r}; the table has {[f.name for f in fields.values()]}")
+    col = fields[asked.lower()].name
+    if rename is not None and rename[1].lower() != col.lower() and rename[1].lower() in fields:
+        raise ValueError(f"ALTER TABLE: column {rename[1]!r} already exists")
+    if cow.mapping_mode(dt.metadata().configuration) is not None:
+        raise cow.Unsupported("ALTER TABLE … DROP / RENAME COLUMN on a column-mapped table")
+    checks, generated = cow._table_rules(dt)
+    for what, expr in checks + [(f"generated column {n}", e) for n, e in generated
+                                if not (drop and n == col)]:
+        if _names_column(expr, col):
+            raise ValueError(f"ALTER TABLE: column {col!r} is used by {what} ({expr})")
+    if any(k.lower().startswith("delta.constraints.") for k in dt.metadata().configuration or {}):
+        # create_table_with_add_actions rejects the property ("Error parsing property
+        # 'delta.constraints.…'"), and committing without it would silently drop the constraint.
+        raise cow.Unsupported(f"ALTER TABLE … DROP / RENAME COLUMN on a table with a CHECK constraint "
+                              f"({', '.join(what for what, _ in checks)}): delta-rs cannot carry it "
+                              f"over; drop the constraint first and add it again after")
+    kept = [f for f in fields.values() if not (drop and f.name == col)]
+    if not kept:
+        raise ValueError(f"ALTER TABLE: {col!r} is the table's only column")
+
+    def new_name(name):
+        return rename[1] if rename is not None and name == col else name
+    select = ", ".join(f"{quote_ident(f.name)} AS {quote_ident(new_name(f.name))}" for f in kept)
+    data = cur.sql(f"SELECT {select} FROM delta_scan({cow._lit(path)}, version => {int(read_version)})")
+    data = _normalized(coerce_naive_timestamps(data, path=path, storage_options=storage_options,
+                                               retype_ok=True), "alter table")
+    view = tmp_name("alter", path)
+    _temp_view(cur, data, view)
+    try:
+        _replace_table(cur, view, data, dt, path,
+                       [new_name(p) for p in (dt.metadata().partition_columns or [])
+                        if not (drop and p == col)],
+                       storage_options, read_version, None, None,
+                       kept={"not_null": [new_name(f.name) for f in kept if not f.nullable],
+                             "metadata": {new_name(f.name): dict(f.metadata) for f in kept if f.metadata},
+                             "description": dt.metadata().description})
+    finally:
+        cur.execute(f'DROP VIEW IF EXISTS "{view}"')
+    _after_overwrite(path, storage_options)
+
+
+def _after_overwrite(path: str, storage_options: Optional[Dict[str, str]]) -> None:
+    """Housekeeping after a whole-table overwrite, never fatal (same contract as :func:`_maintain`):
+    the overwrite has already landed, so a store fault while reclaiming old versions must not report
+    it failed."""
+    try:
+        dt = _delta_table(path, storage_options)
+        # A fresh table (this overwrite created v0) has no prior versions to reclaim.
+        if dt.version() > 0:
+            dt.vacuum(dry_run=False)  # safe default 168h retention (no concurrent reader broken)
+            dt.cleanup_metadata()
+    except Exception as e:
+        logger.warning(f"post-overwrite vacuum/cleanup skipped (data commit already succeeded): {e}")
 
 
 def replace_rows(cur, path: str, data, predicate: str, *, read_version: int,
@@ -1623,17 +1703,7 @@ def write_delta(
                  row_group_rows=row_group_rows, target_file_size=target_file_size)
 
     if mode == "overwrite":
-        # Post-commit housekeeping, never fatal (same contract as _maintain): the overwrite has
-        # already landed, so a store fault while reclaiming old versions must not report it failed.
-        try:
-            dt = _delta_table(path, storage_options)
-            # A fresh table (this overwrite created v0) has no prior versions — nothing for vacuum or
-            # cleanup_metadata to reclaim, so skip both store-listing operations on a brand-new create.
-            if dt.version() > 0:
-                dt.vacuum(dry_run=False)  # safe default 168h retention (no concurrent reader broken)
-                dt.cleanup_metadata()
-        except Exception as e:
-            logger.warning(f"post-overwrite vacuum/cleanup skipped (data commit already succeeded): {e}")
+        _after_overwrite(path, storage_options)
     else:  # append
         _maintain(cur, path, storage_options=storage_options,
                   target_file_size=target_file_size, row_group_cap=row_group_rows)
